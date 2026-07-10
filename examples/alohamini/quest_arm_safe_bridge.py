@@ -255,6 +255,41 @@ class FullArmController:
         self.wrist_yaw.apply_delta(self.sign_wrist_yaw * yaw_delta * self.rot_scale)
         self.wrist_roll.apply_delta(self.sign_wrist_roll * roll_delta * self.rot_scale)
 
+    def hold_from_observation(self, obs: Dict[str, Any]) -> None:
+        """
+        将所有关节目标更新为机器人当前实际位置。
+
+        用于：
+        1. 松开 grip
+        2. UDP 超时
+        3. 安全停止
+
+        这里必须使用实际 observation，而不是继续保持旧 target。
+        """
+        joints = (
+            self.pan,
+            self.lift,
+            self.elbow,
+            self.wrist_flex,
+            self.wrist_yaw,
+            self.wrist_roll,
+        )
+
+        for joint in joints:
+            if joint.key not in obs:
+                raise RuntimeError(
+                    f"Cannot freeze joint because observation is missing: {joint.key}"
+                )
+
+            # 冻结必须使用当前实际位置，不要使用旧目标
+            joint.target = float(obs[joint.key])
+
+        # 清空手柄相对控制参考
+        # 下次重新按 grip 时，会重新记录手柄初始姿态，不会突然跳动
+        self.was_enabled = False
+        self.last_pos = None
+        self.last_euler = None
+
     def targets(self) -> Dict[str, float]:
         return {
             self.pan.key: self.pan.target,
@@ -346,6 +381,7 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--listen-host", default="0.0.0.0")
     parser.add_argument("--listen-port", type=int, default=5005)
+    parser.add_argument("--udp-timeout", type=float, default=0.5, help="超过该秒数未收到 Quest UDP 数据时进入安全停止",)
     parser.add_argument("--remote-ip", default="127.0.0.1")
     parser.add_argument("--robot-model", default="alohamini2")
 
@@ -427,7 +463,7 @@ def main() -> None:
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((args.listen_host, args.listen_port))
-    sock.settimeout(0.2)
+    sock.settimeout(args.udp_timeout)
 
     print(f"[UDP] Listening on {args.listen_host}:{args.listen_port}")
     print(f"[CTRL] hand={args.hand}, enable_key={enable_key}, threshold={args.enable_threshold}")
@@ -528,7 +564,17 @@ def main() -> None:
 
     latest_payload = None
     latest_addr = None
+
+    # 使用 monotonic，不受系统时间修改影响
+    last_packet_time: Optional[float] = None
     last_send = 0.0
+
+    # 上一帧是否真正启用了机械臂控制
+    previous_enabled = False
+
+    # UDP 超时后锁定，必须先松开 grip，才能重新控制
+    timeout_latched = False
+    timeout_reported = False
 
     try:
         while True:
@@ -538,52 +584,183 @@ def main() -> None:
                 if isinstance(payload, dict):
                     latest_payload = payload
                     latest_addr = addr
+                    last_packet_time=time.monotonic()
             except socket.timeout:
                 pass
             except Exception as exc:
                 print("[UDP][WARN]", exc)
                 continue
 
-            if latest_payload is None:
+                      # 还从未收到过 Quest 数据
+            if latest_payload is None or last_packet_time is None:
                 continue
 
-            now = time.time()
+            now = time.monotonic()
+
+            # 控制循环限频
             if now - last_send < period:
                 continue
             last_send = now
 
+            # ============================================================
+            # 1. UDP 超时检测
+            # ============================================================
+            udp_timeout = (now - last_packet_time) > args.udp_timeout
+
+            if udp_timeout:
+                timeout_latched = True
+
+                if not timeout_reported:
+                    print(
+                        f"[SAFETY][UDP_TIMEOUT] "
+                        f"No Quest packet for {now - last_packet_time:.3f}s. "
+                        "Freezing arm at current observation."
+                    )
+                    timeout_reported = True
+
+                # dry-run 时没有机器人 observation
+                if args.dry_run:
+                    ctrl.update(
+                        pos=(0.0, 0.0, 0.0),
+                        euler=(0.0, 0.0, 0.0),
+                        enabled=False,
+                    )
+                    previous_enabled = False
+                    continue
+
+                assert robot is not None
+
+                # 获取此刻机械臂真实位置
+                obs = robot.get_observation()
+
+                # 将控制器内部目标同步为真实位置
+                ctrl.hold_from_observation(obs)
+
+                # 夹爪也冻结在当前实际位置
+                if args.enable_gripper and gripper_ctrl is not None:
+                    if gripper_ctrl.key in obs:
+                        gripper_ctrl.target = float(obs[gripper_ctrl.key])
+
+                # 以当前 observation 构造 action：
+                # 所有关节保持当前位置，底盘速度自动清零
+                action = build_safe_action_from_observation(robot, obs)
+
+                robot.send_action(action)
+
+                previous_enabled = False
+                continue
+
+            # 当前 UDP 已恢复
+            timeout_reported = False
+
+            # ============================================================
+            # 2. 解析当前 Quest 数据
+            # ============================================================
             hand_pos = (
                 get_float(latest_payload, x_key, 0.0),
                 get_float(latest_payload, y_key, 0.0),
                 get_float(latest_payload, z_key, 0.0),
             )
+
             qx = get_float(latest_payload, qx_key, 0.0)
             qy = get_float(latest_payload, qy_key, 0.0)
             qz = get_float(latest_payload, qz_key, 0.0)
             qw = get_float(latest_payload, qw_key, 1.0)
+
             euler = quat_to_euler(qx, qy, qz, qw)
 
             enable_val = get_float(latest_payload, enable_key, 0.0)
-            enabled = enable_val >= args.enable_threshold
+            raw_enabled = enable_val >= args.enable_threshold
 
-            ctrl.update(hand_pos, euler, enabled)
+            # ============================================================
+            # 3. UDP 超时恢复后的重新解锁
+            # ============================================================
+            if timeout_latched:
+                if raw_enabled:
+                    # 超时时如果 grip 一直按着，禁止立刻恢复
+                    enabled = False
+                    print(
+                        "[SAFETY][WAIT_RELEASE] "
+                        "UDP recovered, but grip is still pressed. "
+                        "Release grip before re-enabling control."
+                    )
+                else:
+                    # 检测到 grip 已松开，解除超时锁定
+                    timeout_latched = False
+                    enabled = False
+                    print(
+                        "[SAFETY][REARMED] "
+                        "Grip released. Press grip again to resume control."
+                    )
+            else:
+                enabled = raw_enabled
 
-            if args.enable_gripper and gripper_ctrl is not None:
-                trigger_val = get_float(latest_payload, args.gripper_trigger_key, 0.0)
-                gripper_ctrl.update(trigger_val)
-
+            # ============================================================
+            # 4. 获取机器人实际 observation
+            # ============================================================
             if args.dry_run:
+                ctrl.update(hand_pos, euler, enabled)
+
                 print(
-                    f"[DRY] from={latest_addr} enabled={enabled} enable={enable_val:.3f} "
-                    f"pos=({hand_pos[0]:.3f},{hand_pos[1]:.3f},{hand_pos[2]:.3f}) "
-                    f"euler=({euler[0]:.3f},{euler[1]:.3f},{euler[2]:.3f}) {ctrl.debug()}"
+                    f"[DRY] from={latest_addr} "
+                    f"enabled={enabled} "
+                    f"raw_enabled={raw_enabled} "
+                    f"udp_timeout={udp_timeout} "
+                    f"enable={enable_val:.3f} "
+                    f"pos=({hand_pos[0]:.3f},"
+                    f"{hand_pos[1]:.3f},"
+                    f"{hand_pos[2]:.3f}) "
+                    f"euler=({euler[0]:.3f},"
+                    f"{euler[1]:.3f},"
+                    f"{euler[2]:.3f}) "
+                    f"{ctrl.debug()}"
                 )
+
+                previous_enabled = enabled
                 continue
 
             assert robot is not None
             obs = robot.get_observation()
+
+            # ============================================================
+            # 5. grip 从按下变成松开：冻结实际位置
+            # ============================================================
+            grip_released = previous_enabled and not enabled
+
+            if grip_released:
+                ctrl.hold_from_observation(obs)
+
+                if args.enable_gripper and gripper_ctrl is not None:
+                    if gripper_ctrl.key in obs:
+                        gripper_ctrl.target = float(obs[gripper_ctrl.key])
+
+                print(
+                    "[SAFETY][GRIP_RELEASED] "
+                    "Arm targets synchronized to current observation."
+                )
+
+            # ============================================================
+            # 6. 更新机械臂控制目标
+            # ============================================================
+            if enabled:
+                ctrl.update(hand_pos, euler, True)
+
+                # 夹爪建议只在机械臂被使能时更新
+                if args.enable_gripper and gripper_ctrl is not None:
+                    trigger_val = get_float(
+                        latest_payload,
+                        args.gripper_trigger_key,
+                        0.0,
+                    )
+                    gripper_ctrl.update(trigger_val)
+            else:
+                # 清空手柄参考，但不改变已经冻结的关节目标
+                ctrl.update(hand_pos, euler, False)
+
+            # 基于当前实际 observation 构造安全 action
             action = build_safe_action_from_observation(robot, obs)
 
+            # 用控制器目标覆盖右臂相关关节
             for key, val in ctrl.targets().items():
                 action[key] = float(val)
 
@@ -592,16 +769,22 @@ def main() -> None:
 
             robot.send_action(action)
 
+            previous_enabled = enabled
+
             grip_text = ""
             if args.enable_gripper and gripper_ctrl is not None:
                 grip_text = f", gripper={gripper_ctrl.target:.3f}"
 
             print(
-                f"[SEND] from={latest_addr} enabled={enabled} enable={enable_val:.3f} "
-                f"pos=({hand_pos[0]:.3f},{hand_pos[1]:.3f},{hand_pos[2]:.3f}) "
-                f"euler=({euler[0]:.3f},{euler[1]:.3f},{euler[2]:.3f}) "
-                f"{ctrl.debug()}{grip_text}"
-            )
+            f"[SEND] from={latest_addr} "
+            f"enabled={enabled} "
+            f"raw_enabled={raw_enabled} "
+            f"timeout_latched={timeout_latched} "
+            f"enable={enable_val:.3f} "
+            f"pos=({hand_pos[0]:.3f},{hand_pos[1]:.3f},{hand_pos[2]:.3f}) "
+            f"euler=({euler[0]:.3f},{euler[1]:.3f},{euler[2]:.3f}) "
+            f"{ctrl.debug()}{grip_text}"
+        )
 
     except KeyboardInterrupt:
         print("\n[EXIT] KeyboardInterrupt")
