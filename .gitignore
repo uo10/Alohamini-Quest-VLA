@@ -176,3 +176,31 @@ outputs/
 *.urdf
 *.xml
 *.part
+
+# Quest teleoperation local artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.log
+
+logs/
+dataset/
+datasets/
+recordings/
+videos/
+outputs/
+
+*.mp4
+*.avi
+*.bag
+*.tar
+*.tar.gz
+
+.env
+.vscode/
+.idea/
+wandb/
+
+# Local secrets
+*token*
+*.pem

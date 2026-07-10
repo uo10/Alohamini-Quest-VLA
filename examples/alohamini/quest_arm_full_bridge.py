@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+quest_arm_full_bridge.py
+
+Quest/Unity UDP -> AlohaMini 右臂完整控制桥接脚本。
+
+当前控制：
+1. shoulder_pan       手柄左右平移
+2. shoulder_lift      手柄上下平移
+3. elbow_flex         手柄前后平移
+4. wrist_flex         默认用 roll 旋转控制
+5. wrist_yaw          默认用 yaw 旋转控制
+6. wrist_roll         默认用 pitch 旋转控制
+7. gripper            可选，默认不开启，需要 --enable-gripper
+
+重要映射：
+你已经确认右腕旋转和夹爪源码 key 存在反向关系，所以本脚本默认采用桥接层修正：
+- 实际 wrist_roll 使用 key: arm_right_gripper.pos
+- 实际 gripper    使用 key: arm_right_wrist_roll.pos
+
+不要改 lerobot 源码，在本脚本参数里修正即可。
+
+操作方式：
+- 按住右手 grip：允许机械臂 6 个关节跟随手柄增量移动
+- 松开右手 grip：机械臂保持当前目标
+- 右 trigger：可选控制夹爪，需要加 --enable-gripper
+
+运行前：
+终端 1：
+python -m lerobot.robots.alohamini.lekiwi_host --robot_model alohamini2
+
+终端 2：
+python examples/alohamini/quest_arm_full_bridge.py \
+  --listen-host 0.0.0.0 \
+  --listen-port 5005 \
+  --remote-ip 127.0.0.1 \
+  --robot-model alohamini2 \
+  --hand right \
+  --fps 10 \
+  --pos-scale 80 \
+  --rot-scale 120 \
+  --safe-pan 60 \
+  --safe-lift 45 \
+  --safe-elbow 45 \
+  --safe-wrist-flex 60 \
+  --safe-wrist-yaw 60 \
+  --safe-wrist-roll 20 \
+  --max-step-arm 4 \
+  --max-step-wrist 3 \
+  --max-step-wrist-roll 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import socket
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
+
+from lerobot.robots.alohamini import LeKiwiClient, LeKiwiClientConfig
+
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def get_float(payload: Dict[str, Any], key: str, default: float = 0.0) -> float:
+    try:
+        value = float(payload.get(key, default))
+        if not math.isfinite(value):
+            return default
+        return value
+    except Exception:
+        return default
+
+
+def make_robot_config(remote_ip: str, robot_model: str):
+    try:
+        return LeKiwiClientConfig(
+            remote_ip=remote_ip,
+            id="quest_arm_full_bridge",
+            robot_model=robot_model,
+        )
+    except TypeError:
+        return LeKiwiClientConfig(remote_ip=remote_ip, id="quest_arm_full_bridge")
+
+
+def build_safe_action_from_observation(robot, obs: Dict[str, Any]) -> Dict[str, float]:
+    action: Dict[str, float] = {}
+    missing = []
+
+    for key in robot.action_features.keys():
+        if key not in obs:
+            missing.append(key)
+        else:
+            action[key] = float(obs[key])
+
+    if missing:
+        raise RuntimeError(
+            "Action/observation keys mismatch. Refuse to fill missing keys with 0.0. "
+            f"Missing keys: {missing}"
+        )
+
+    for key in ("x.vel", "y.vel", "theta.vel"):
+        if key in action:
+            action[key] = 0.0
+
+    return action
+
+
+def quat_to_euler(x: float, y: float, z: float, w: float) -> Tuple[float, float, float]:
+    # roll
+    sinr_cosp = 2.0 * (w * x + y * z)
+    cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
+    roll = math.atan2(sinr_cosp, cosr_cosp)
+
+    # pitch
+    sinp = 2.0 * (w * y - z * x)
+    if abs(sinp) >= 1.0:
+        pitch = math.copysign(math.pi / 2.0, sinp)
+    else:
+        pitch = math.asin(sinp)
+
+    # yaw
+    siny_cosp = 2.0 * (w * z + x * y)
+    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    yaw = math.atan2(siny_cosp, cosy_cosp)
+
+    return roll, pitch, yaw
+
+
+def angle_delta(cur: float, last: float) -> float:
+    d = cur - last
+    while d > math.pi:
+        d -= 2.0 * math.pi
+    while d < -math.pi:
+        d += 2.0 * math.pi
+    return d
+
+
+def select_axis_delta(axis: str, d_roll: float, d_pitch: float, d_yaw: float) -> float:
+    axis = axis.lower()
+    if axis == "roll":
+        return d_roll
+    if axis == "pitch":
+        return d_pitch
+    if axis == "yaw":
+        return d_yaw
+    raise ValueError(f"Invalid axis: {axis}. Use roll/pitch/yaw.")
+
+
+@dataclass
+class JointTarget:
+    name: str
+    key: str
+    target: float
+    min_value: float
+    max_value: float
+    max_step: float
+
+    def apply_delta(self, delta: float) -> None:
+        delta = clamp(float(delta), -self.max_step, self.max_step)
+        self.target = clamp(self.target + delta, self.min_value, self.max_value)
+
+
+class FullArmController:
+    def __init__(
+        self,
+        pan: JointTarget,
+        lift: JointTarget,
+        elbow: JointTarget,
+        wrist_flex: JointTarget,
+        wrist_yaw: JointTarget,
+        wrist_roll: JointTarget,
+        pos_scale: float,
+        rot_scale: float,
+        sign_pan: float,
+        sign_lift: float,
+        sign_elbow: float,
+        sign_wrist_flex: float,
+        sign_wrist_yaw: float,
+        sign_wrist_roll: float,
+        wrist_flex_axis: str,
+        wrist_yaw_axis: str,
+        wrist_roll_axis: str,
+    ) -> None:
+        self.pan = pan
+        self.lift = lift
+        self.elbow = elbow
+        self.wrist_flex = wrist_flex
+        self.wrist_yaw = wrist_yaw
+        self.wrist_roll = wrist_roll
+
+        self.pos_scale = float(pos_scale)
+        self.rot_scale = float(rot_scale)
+
+        self.sign_pan = float(sign_pan)
+        self.sign_lift = float(sign_lift)
+        self.sign_elbow = float(sign_elbow)
+        self.sign_wrist_flex = float(sign_wrist_flex)
+        self.sign_wrist_yaw = float(sign_wrist_yaw)
+        self.sign_wrist_roll = float(sign_wrist_roll)
+
+        self.wrist_flex_axis = wrist_flex_axis
+        self.wrist_yaw_axis = wrist_yaw_axis
+        self.wrist_roll_axis = wrist_roll_axis
+
+        self.last_pos: Optional[Tuple[float, float, float]] = None
+        self.last_euler: Optional[Tuple[float, float, float]] = None
+        self.was_enabled = False
+
+    def update(self, pos: Tuple[float, float, float], euler: Tuple[float, float, float], enabled: bool) -> None:
+        if not enabled:
+            self.was_enabled = False
+            self.last_pos = None
+            self.last_euler = None
+            return
+
+        if not self.was_enabled or self.last_pos is None or self.last_euler is None:
+            self.last_pos = pos
+            self.last_euler = euler
+            self.was_enabled = True
+            return
+
+        lx, ly, lz = self.last_pos
+        cx, cy, cz = pos
+
+        lr, lp, lyaw = self.last_euler
+        cr, cp, cyaw = euler
+
+        dx = cx - lx
+        dy = cy - ly
+        dz = cz - lz
+
+        d_roll = angle_delta(cr, lr)
+        d_pitch = angle_delta(cp, lp)
+        d_yaw = angle_delta(cyaw, lyaw)
+
+        self.last_pos = pos
+        self.last_euler = euler
+
+        self.pan.apply_delta(self.sign_pan * dx * self.pos_scale)
+        self.lift.apply_delta(self.sign_lift * dy * self.pos_scale)
+        self.elbow.apply_delta(self.sign_elbow * dz * self.pos_scale)
+
+        flex_delta = select_axis_delta(self.wrist_flex_axis, d_roll, d_pitch, d_yaw)
+        yaw_delta = select_axis_delta(self.wrist_yaw_axis, d_roll, d_pitch, d_yaw)
+        roll_delta = select_axis_delta(self.wrist_roll_axis, d_roll, d_pitch, d_yaw)
+
+        self.wrist_flex.apply_delta(self.sign_wrist_flex * flex_delta * self.rot_scale)
+        self.wrist_yaw.apply_delta(self.sign_wrist_yaw * yaw_delta * self.rot_scale)
+        self.wrist_roll.apply_delta(self.sign_wrist_roll * roll_delta * self.rot_scale)
+
+    def targets(self) -> Dict[str, float]:
+        return {
+            self.pan.key: self.pan.target,
+            self.lift.key: self.lift.target,
+            self.elbow.key: self.elbow.target,
+            self.wrist_flex.key: self.wrist_flex.target,
+            self.wrist_yaw.key: self.wrist_yaw.target,
+            self.wrist_roll.key: self.wrist_roll.target,
+        }
+
+    def debug(self) -> str:
+        return (
+            f"pan={self.pan.target:.3f}, "
+            f"lift={self.lift.target:.3f}, "
+            f"elbow={self.elbow.target:.3f}, "
+            f"wrist_flex={self.wrist_flex.target:.3f}, "
+            f"wrist_yaw={self.wrist_yaw.target:.3f}, "
+            f"wrist_roll={self.wrist_roll.target:.3f}"
+        )
+
+
+class GripperController:
+    """
+    可选夹爪控制器。
+
+    默认不用。加 --enable-gripper 后启用。
+    策略较保守：
+    - trigger > threshold：缓慢闭合
+    - trigger <= threshold：保持，不自动张开
+    - 如需张开，可加 --gripper-open-when-release 让松开 trigger 自动张开
+    """
+    def __init__(
+        self,
+        key: str,
+        initial: float,
+        close_limit: float,
+        open_limit: float,
+        close_speed: float,
+        open_speed: float,
+        max_step: float,
+        threshold: float,
+        open_when_release: bool,
+    ) -> None:
+        self.key = key
+        self.target = clamp(float(initial), float(close_limit), float(open_limit))
+        self.close_limit = float(close_limit)
+        self.open_limit = float(open_limit)
+        self.close_speed = float(close_speed)
+        self.open_speed = float(open_speed)
+        self.max_step = float(max_step)
+        self.threshold = float(threshold)
+        self.open_when_release = bool(open_when_release)
+        self.last_time = time.time()
+
+    def update(self, trigger: float) -> None:
+        now = time.time()
+        dt = max(0.001, min(now - self.last_time, 0.2))
+        self.last_time = now
+
+        trigger = clamp(float(trigger), 0.0, 1.0)
+
+        if trigger > self.threshold:
+            delta = -self.close_speed * trigger * dt
+        elif self.open_when_release:
+            delta = self.open_speed * dt
+        else:
+            delta = 0.0
+
+        delta = clamp(delta, -self.max_step, self.max_step)
+        self.target = clamp(self.target + delta, self.close_limit, self.open_limit)
+
+
+def make_joint(obs: Dict[str, Any], name: str, key: str, safe_range: float, max_step: float) -> JointTarget:
+    if key not in obs:
+        raise RuntimeError(f"Joint key not found in observation: {key}")
+    cur = float(obs[key])
+    return JointTarget(
+        name=name,
+        key=key,
+        target=cur,
+        min_value=cur - float(safe_range),
+        max_value=cur + float(safe_range),
+        max_step=float(max_step),
+    )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser("Quest UDP -> AlohaMini full right arm bridge")
+
+    parser.add_argument("--listen-host", default="0.0.0.0")
+    parser.add_argument("--listen-port", type=int, default=5005)
+    parser.add_argument("--remote-ip", default="127.0.0.1")
+    parser.add_argument("--robot-model", default="alohamini2")
+
+    parser.add_argument("--hand", choices=["right", "left"], default="right")
+    parser.add_argument("--enable-key", default=None)
+    parser.add_argument("--enable-threshold", type=float, default=0.5)
+
+    parser.add_argument("--pan-key", default="arm_right_shoulder_pan.pos")
+    parser.add_argument("--lift-key", default="arm_right_shoulder_lift.pos")
+    parser.add_argument("--elbow-key", default="arm_right_elbow_flex.pos")
+    parser.add_argument("--wrist-flex-key", default="arm_right_wrist_flex.pos")
+    parser.add_argument("--wrist-yaw-key", default="arm_right_wrist_yaw.pos")
+
+    # 注意：由于你确认源码映射反了，实际 wrist_roll 默认用 arm_right_gripper.pos
+    parser.add_argument("--wrist-roll-key", default="arm_right_gripper.pos")
+
+    parser.add_argument("--fps", type=float, default=10.0)
+    parser.add_argument("--pos-scale", type=float, default=80.0)
+    parser.add_argument("--rot-scale", type=float, default=120.0)
+
+    parser.add_argument("--max-step-arm", type=float, default=4.0)
+    parser.add_argument("--max-step-wrist", type=float, default=3.0)
+    parser.add_argument("--max-step-wrist-roll", type=float, default=1.0)
+
+    parser.add_argument("--safe-pan", type=float, default=60.0)
+    parser.add_argument("--safe-lift", type=float, default=45.0)
+    parser.add_argument("--safe-elbow", type=float, default=45.0)
+    parser.add_argument("--safe-wrist-flex", type=float, default=60.0)
+    parser.add_argument("--safe-wrist-yaw", type=float, default=60.0)
+    parser.add_argument("--safe-wrist-roll", type=float, default=20.0)
+
+    # 方向符号
+    parser.add_argument("--sign-pan", type=float, default=1.0)
+    parser.add_argument("--sign-lift", type=float, default=1.0)
+    parser.add_argument("--sign-elbow", type=float, default=1.0)
+    parser.add_argument("--sign-wrist-flex", type=float, default=1.0)
+    parser.add_argument("--sign-wrist-yaw", type=float, default=1.0)
+    parser.add_argument("--sign-wrist-roll", type=float, default=1.0)
+
+    # 旋转轴映射。你刚刚确认 flex 用 roll 更敏感，所以默认 flex=roll。
+    parser.add_argument("--wrist-flex-axis", choices=["roll", "pitch", "yaw"], default="roll")
+    parser.add_argument("--wrist-yaw-axis", choices=["roll", "pitch", "yaw"], default="yaw")
+    parser.add_argument("--wrist-roll-axis", choices=["roll", "pitch", "yaw"], default="pitch")
+
+    # 可选夹爪
+    parser.add_argument("--enable-gripper", action="store_true")
+    # 注意：由于你确认源码映射反了，实际 gripper 默认用 arm_right_wrist_roll.pos
+    parser.add_argument("--gripper-key", default="arm_right_wrist_roll.pos")
+    parser.add_argument("--gripper-trigger-key", default="r_trigger")
+    parser.add_argument("--gripper-close-limit", type=float, default=10.0)
+    parser.add_argument("--gripper-open-limit", type=float, default=60.0)
+    parser.add_argument("--gripper-close-speed", type=float, default=8.0)
+    parser.add_argument("--gripper-open-speed", type=float, default=15.0)
+    parser.add_argument("--gripper-max-step", type=float, default=1.0)
+    parser.add_argument("--gripper-threshold", type=float, default=0.1)
+    parser.add_argument("--gripper-open-when-release", action="store_true")
+
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--print-keys", action="store_true")
+
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    prefix = "r" if args.hand == "right" else "l"
+    enable_key = args.enable_key or f"{prefix}_grip"
+
+    x_key = f"{prefix}_x"
+    y_key = f"{prefix}_y"
+    z_key = f"{prefix}_z"
+    qx_key = f"{prefix}_rx"
+    qy_key = f"{prefix}_ry"
+    qz_key = f"{prefix}_rz"
+    qw_key = f"{prefix}_rw"
+
+    period = 1.0 / max(args.fps, 0.1)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((args.listen_host, args.listen_port))
+    sock.settimeout(0.2)
+
+    print(f"[UDP] Listening on {args.listen_host}:{args.listen_port}")
+    print(f"[CTRL] hand={args.hand}, enable_key={enable_key}, threshold={args.enable_threshold}")
+    print("[CTRL] Controlling 6 arm joints. Gripper optional.")
+    print(f"[CTRL] wrist_roll_key={args.wrist_roll_key}")
+    print(f"[CTRL] gripper_enabled={args.enable_gripper}, gripper_key={args.gripper_key}")
+    print(f"[CTRL] axes: flex={args.wrist_flex_axis}, yaw={args.wrist_yaw_axis}, roll={args.wrist_roll_axis}")
+    print(f"[CTRL] pos_scale={args.pos_scale}, rot_scale={args.rot_scale}, fps={args.fps}")
+
+    robot = None
+
+    if not args.dry_run:
+        cfg = make_robot_config(args.remote_ip, args.robot_model)
+        robot = LeKiwiClient(cfg)
+        print("[ROBOT] Connecting to LeKiwi host...")
+        robot.connect()
+        print("[ROBOT] Connected.")
+        obs = robot.get_observation()
+
+        if args.print_keys:
+            print("\n=== ACTION FEATURES ===")
+            for k in robot.action_features.keys():
+                print(k)
+            print("\n=== OBSERVATION KEYS ===")
+            for k in obs.keys():
+                print(k, "=", obs[k])
+            print("=" * 60)
+
+        required_keys = [
+            args.pan_key,
+            args.lift_key,
+            args.elbow_key,
+            args.wrist_flex_key,
+            args.wrist_yaw_key,
+            args.wrist_roll_key,
+        ]
+        if args.enable_gripper:
+            required_keys.append(args.gripper_key)
+
+        for key in required_keys:
+            if key not in robot.action_features:
+                raise RuntimeError(f"Key not in action_features: {key}")
+            if key not in obs:
+                raise RuntimeError(f"Key not in observation: {key}")
+
+        pan = make_joint(obs, "pan", args.pan_key, args.safe_pan, args.max_step_arm)
+        lift = make_joint(obs, "lift", args.lift_key, args.safe_lift, args.max_step_arm)
+        elbow = make_joint(obs, "elbow", args.elbow_key, args.safe_elbow, args.max_step_arm)
+        wrist_flex = make_joint(obs, "wrist_flex", args.wrist_flex_key, args.safe_wrist_flex, args.max_step_wrist)
+        wrist_yaw = make_joint(obs, "wrist_yaw", args.wrist_yaw_key, args.safe_wrist_yaw, args.max_step_wrist)
+        wrist_roll = make_joint(obs, "wrist_roll", args.wrist_roll_key, args.safe_wrist_roll, args.max_step_wrist_roll)
+
+        gripper_ctrl = None
+        if args.enable_gripper:
+            gripper_ctrl = GripperController(
+                key=args.gripper_key,
+                initial=float(obs[args.gripper_key]),
+                close_limit=args.gripper_close_limit,
+                open_limit=args.gripper_open_limit,
+                close_speed=args.gripper_close_speed,
+                open_speed=args.gripper_open_speed,
+                max_step=args.gripper_max_step,
+                threshold=args.gripper_threshold,
+                open_when_release=args.gripper_open_when_release,
+            )
+    else:
+        pan = JointTarget("pan", args.pan_key, 0, -args.safe_pan, args.safe_pan, args.max_step_arm)
+        lift = JointTarget("lift", args.lift_key, 0, -args.safe_lift, args.safe_lift, args.max_step_arm)
+        elbow = JointTarget("elbow", args.elbow_key, 0, -args.safe_elbow, args.safe_elbow, args.max_step_arm)
+        wrist_flex = JointTarget("wrist_flex", args.wrist_flex_key, 0, -args.safe_wrist_flex, args.safe_wrist_flex, args.max_step_wrist)
+        wrist_yaw = JointTarget("wrist_yaw", args.wrist_yaw_key, 0, -args.safe_wrist_yaw, args.safe_wrist_yaw, args.max_step_wrist)
+        wrist_roll = JointTarget("wrist_roll", args.wrist_roll_key, 0, -args.safe_wrist_roll, args.safe_wrist_roll, args.max_step_wrist_roll)
+        gripper_ctrl = None
+
+    ctrl = FullArmController(
+        pan=pan,
+        lift=lift,
+        elbow=elbow,
+        wrist_flex=wrist_flex,
+        wrist_yaw=wrist_yaw,
+        wrist_roll=wrist_roll,
+        pos_scale=args.pos_scale,
+        rot_scale=args.rot_scale,
+        sign_pan=args.sign_pan,
+        sign_lift=args.sign_lift,
+        sign_elbow=args.sign_elbow,
+        sign_wrist_flex=args.sign_wrist_flex,
+        sign_wrist_yaw=args.sign_wrist_yaw,
+        sign_wrist_roll=args.sign_wrist_roll,
+        wrist_flex_axis=args.wrist_flex_axis,
+        wrist_yaw_axis=args.wrist_yaw_axis,
+        wrist_roll_axis=args.wrist_roll_axis,
+    )
+
+    print("[INIT] Safe ranges:")
+    for j in (pan, lift, elbow, wrist_flex, wrist_yaw, wrist_roll):
+        print(f"  {j.name:>12s}: {j.key}, current={j.target:.3f}, range=[{j.min_value:.3f}, {j.max_value:.3f}], max_step={j.max_step}")
+
+    latest_payload = None
+    latest_addr = None
+    last_send = 0.0
+
+    try:
+        while True:
+            try:
+                data, addr = sock.recvfrom(65535)
+                payload = json.loads(data.decode("utf-8"))
+                if isinstance(payload, dict):
+                    latest_payload = payload
+                    latest_addr = addr
+            except socket.timeout:
+                pass
+            except Exception as exc:
+                print("[UDP][WARN]", exc)
+                continue
+
+            if latest_payload is None:
+                continue
+
+            now = time.time()
+            if now - last_send < period:
+                continue
+            last_send = now
+
+            hand_pos = (
+                get_float(latest_payload, x_key, 0.0),
+                get_float(latest_payload, y_key, 0.0),
+                get_float(latest_payload, z_key, 0.0),
+            )
+            qx = get_float(latest_payload, qx_key, 0.0)
+            qy = get_float(latest_payload, qy_key, 0.0)
+            qz = get_float(latest_payload, qz_key, 0.0)
+            qw = get_float(latest_payload, qw_key, 1.0)
+            euler = quat_to_euler(qx, qy, qz, qw)
+
+            enable_val = get_float(latest_payload, enable_key, 0.0)
+            enabled = enable_val >= args.enable_threshold
+
+            ctrl.update(hand_pos, euler, enabled)
+
+            if args.enable_gripper and gripper_ctrl is not None:
+                trigger_val = get_float(latest_payload, args.gripper_trigger_key, 0.0)
+                gripper_ctrl.update(trigger_val)
+
+            if args.dry_run:
+                print(
+                    f"[DRY] from={latest_addr} enabled={enabled} enable={enable_val:.3f} "
+                    f"pos=({hand_pos[0]:.3f},{hand_pos[1]:.3f},{hand_pos[2]:.3f}) "
+                    f"euler=({euler[0]:.3f},{euler[1]:.3f},{euler[2]:.3f}) {ctrl.debug()}"
+                )
+                continue
+
+            assert robot is not None
+            obs = robot.get_observation()
+            action = build_safe_action_from_observation(robot, obs)
+
+            for key, val in ctrl.targets().items():
+                action[key] = float(val)
+
+            if args.enable_gripper and gripper_ctrl is not None:
+                action[gripper_ctrl.key] = float(gripper_ctrl.target)
+
+            robot.send_action(action)
+
+            grip_text = ""
+            if args.enable_gripper and gripper_ctrl is not None:
+                grip_text = f", gripper={gripper_ctrl.target:.3f}"
+
+            print(
+                f"[SEND] from={latest_addr} enabled={enabled} enable={enable_val:.3f} "
+                f"pos=({hand_pos[0]:.3f},{hand_pos[1]:.3f},{hand_pos[2]:.3f}) "
+                f"euler=({euler[0]:.3f},{euler[1]:.3f},{euler[2]:.3f}) "
+                f"{ctrl.debug()}{grip_text}"
+            )
+
+    except KeyboardInterrupt:
+        print("\n[EXIT] KeyboardInterrupt")
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        if robot is not None:
+            try:
+                if robot.is_connected:
+                    robot.disconnect()
+                    print("[ROBOT] Disconnected.")
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()

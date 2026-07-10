@@ -43,14 +43,14 @@ def lekiwi_cameras_config() -> dict[str, CameraConfig]:
 @RobotConfig.register_subclass("lekiwi")
 @dataclass
 class LeKiwiConfig(RobotConfig):
-    left_port: str = "/dev/am_arm_follower_left"  # port to connect to the bus
-    right_port: str = "/dev/am_arm_follower_right"  # port to connect to the bus
+    left_port: str = "/dev/ttyACM0"  # port to connect to the bus
+    right_port: str = "/dev/ttyACM1"  # port to connect to the bus
     disable_torque_on_disconnect: bool = True
     # robot_model drives all hardware specs: arm DOF, motor models, lift motor, lead screw pitch.
     # alohamini1   – so-arm-5dof,  all sts3215,                  lift sts3215, lead=84 mm/rev
     # alohamini2   – am-arm-6dof,  sts3215/sts3095 (heavy joints), lift sts3095, lead=131 mm/rev
     # alohamini2pro– am-arm-6dof,  sts3250/sts3095 (heavy joints), lift sts3095, lead=131 mm/rev
-    robot_model: str = "alohamini1"
+    robot_model: str = "alohamini2"
 
     # `max_relative_target` limits the magnitude of the relative positional target vector for safety purposes.
     # Set this to a positive scalar to have the same value for all motors, or a list that is the same length as
@@ -99,7 +99,7 @@ class LeKiwiClientConfig(RobotConfig):
     # alohamini1   – so-arm-5dof (6 joints per arm, no wrist_yaw)
     # alohamini2   – am-arm-6dof (7 joints per arm, includes wrist_yaw)
     # alohamini2pro– am-arm-6dof (7 joints per arm, includes wrist_yaw)
-    robot_model: str = "alohamini1"
+    robot_model: str = "alohamini2"
 
     teleop_keys: dict[str, str] = field(
         default_factory=lambda: {

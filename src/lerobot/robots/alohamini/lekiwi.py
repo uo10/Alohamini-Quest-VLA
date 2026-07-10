@@ -59,8 +59,8 @@ _ROBOT_SPECS: dict[str, dict] = {
     "alohamini2": {
         "arm_dof": "am-arm-6dof",
         "standard_motor": "sts3215",
-        "heavy_motor": "sts3095",
-        "lift_motor": "sts3095",
+        "heavy_motor": "sts3215",
+        "lift_motor": "sts3215",
         "lead_mm_per_rev": 131.0,
     },
     "alohamini2pro": {
