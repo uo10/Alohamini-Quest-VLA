@@ -161,11 +161,60 @@ class JointTarget:
     min_value: float
     max_value: float
     max_step: float
+    warning_margin: float = 0.0
 
     def apply_delta(self, delta: float) -> None:
         delta = clamp(float(delta), -self.max_step, self.max_step)
-        self.target = clamp(self.target + delta, self.min_value, self.max_value)
 
+        # 正向运动时，检查与上限的距离
+        if delta > 0:
+            distance = self.max_value - self.target
+
+            # 已到或越过上限：禁止继续向上限运动
+            if distance <= 0:
+                delta = 0.0
+
+            # 接近上限：按距离逐渐降低速度
+            elif self.warning_margin > 0 and distance < self.warning_margin:
+                scale = max(0.15, distance / self.warning_margin)
+                delta *= scale
+
+        # 负向运动时，检查与下限的距离
+        elif delta < 0:
+            distance = self.target - self.min_value
+
+            # 已到或越过下限：禁止继续向下限运动
+            if distance <= 0:
+                delta = 0.0
+
+            # 接近下限：按距离逐渐降低速度
+            elif self.warning_margin > 0 and distance < self.warning_margin:
+                scale = max(0.15, distance / self.warning_margin)
+                delta *= scale
+
+        self.target = clamp(
+            self.target + delta,
+            self.min_value,
+            self.max_value,
+        )
+    def boundary_state(self) -> str:
+        lower_distance = self.target - self.min_value
+        upper_distance = self.max_value - self.target
+
+        if lower_distance <= 0:
+            return "AT_MIN"
+
+        if upper_distance <= 0:
+            return "AT_MAX"
+
+        if self.warning_margin > 0:
+            if lower_distance < self.warning_margin:
+                return "NEAR_MIN"
+
+            if upper_distance < self.warning_margin:
+                return "NEAR_MAX"
+
+        return "NORMAL"
 
 class FullArmController:
     def __init__(
@@ -309,6 +358,16 @@ class FullArmController:
             f"wrist_yaw={self.wrist_yaw.target:.3f}, "
             f"wrist_roll={self.wrist_roll.target:.3f}"
         )
+    def print_limit_state(self) -> None:
+        print(
+            f"[LIMIT] "
+            f"pan={self.pan.boundary_state()} "
+            f"lift={self.lift.boundary_state()} "
+            f"elbow={self.elbow.boundary_state()} "
+            f"flex={self.wrist_flex.boundary_state()} "
+            f"yaw={self.wrist_yaw.boundary_state()} "
+            f"roll={self.wrist_roll.boundary_state()}"
+        )
 
 
 class GripperController:
@@ -362,10 +421,21 @@ class GripperController:
         self.target = clamp(self.target + delta, self.close_limit, self.open_limit)
 
 
-def make_joint(obs: Dict[str, Any], name: str, key: str, safe_range: float, max_step: float) -> JointTarget:
+def make_joint(
+    obs: Dict[str, Any],
+    name: str,
+    key: str,
+    safe_range: float,
+    max_step: float,
+    warning_margin: float = 0.0,
+) -> JointTarget:
     if key not in obs:
-        raise RuntimeError(f"Joint key not found in observation: {key}")
+        raise RuntimeError(
+            f"Joint key not found in observation: {key}"
+        )
+
     cur = float(obs[key])
+
     return JointTarget(
         name=name,
         key=key,
@@ -373,6 +443,7 @@ def make_joint(obs: Dict[str, Any], name: str, key: str, safe_range: float, max_
         min_value=cur - float(safe_range),
         max_value=cur + float(safe_range),
         max_step=float(max_step),
+        warning_margin=float(warning_margin),
     )
 
 
@@ -474,6 +545,7 @@ def main() -> None:
     print(f"[CTRL] pos_scale={args.pos_scale}, rot_scale={args.rot_scale}, fps={args.fps}")
 
     robot = None
+    scale=0.8#警戒区域缩放系数
 
     if not args.dry_run:
         cfg = make_robot_config(args.remote_ip, args.robot_model)
@@ -509,12 +581,59 @@ def main() -> None:
             if key not in obs:
                 raise RuntimeError(f"Key not in observation: {key}")
 
-        pan = make_joint(obs, "pan", args.pan_key, args.safe_pan, args.max_step_arm)
-        lift = make_joint(obs, "lift", args.lift_key, args.safe_lift, args.max_step_arm)
-        elbow = make_joint(obs, "elbow", args.elbow_key, args.safe_elbow, args.max_step_arm)
-        wrist_flex = make_joint(obs, "wrist_flex", args.wrist_flex_key, args.safe_wrist_flex, args.max_step_wrist)
-        wrist_yaw = make_joint(obs, "wrist_yaw", args.wrist_yaw_key, args.safe_wrist_yaw, args.max_step_wrist)
-        wrist_roll = make_joint(obs, "wrist_roll", args.wrist_roll_key, args.safe_wrist_roll, args.max_step_wrist_roll)
+        pan = make_joint(
+            obs,
+            "pan",
+            args.pan_key,
+            args.safe_pan,
+            args.max_step_arm,
+            warning_margin=8.0*scale,
+        )
+
+        lift = make_joint(
+            obs,
+            "lift",
+            args.lift_key,
+            args.safe_lift,
+            args.max_step_arm,
+            warning_margin=6.0*scale,
+        )
+
+        elbow = make_joint(
+            obs,
+            "elbow",
+            args.elbow_key,
+            args.safe_elbow,
+            args.max_step_arm,
+            warning_margin=6.0*scale,
+        )
+
+        wrist_flex = make_joint(
+            obs,
+            "wrist_flex",
+            args.wrist_flex_key,
+            args.safe_wrist_flex,
+            args.max_step_wrist,
+            warning_margin=4.0*scale,
+        )
+
+        wrist_yaw = make_joint(
+            obs,
+            "wrist_yaw",
+            args.wrist_yaw_key,
+            args.safe_wrist_yaw,
+            args.max_step_wrist,
+            warning_margin=4.0*scale,
+        )
+
+        wrist_roll = make_joint(
+            obs,
+            "wrist_roll",
+            args.wrist_roll_key,
+            args.safe_wrist_roll,
+            args.max_step_wrist_roll,
+            warning_margin=2.0*scale,
+        )
 
         gripper_ctrl = None
         if args.enable_gripper:
@@ -530,12 +649,12 @@ def main() -> None:
                 open_when_release=args.gripper_open_when_release,
             )
     else:
-        pan = JointTarget("pan", args.pan_key, 0, -args.safe_pan, args.safe_pan, args.max_step_arm)
-        lift = JointTarget("lift", args.lift_key, 0, -args.safe_lift, args.safe_lift, args.max_step_arm)
-        elbow = JointTarget("elbow", args.elbow_key, 0, -args.safe_elbow, args.safe_elbow, args.max_step_arm)
-        wrist_flex = JointTarget("wrist_flex", args.wrist_flex_key, 0, -args.safe_wrist_flex, args.safe_wrist_flex, args.max_step_wrist)
-        wrist_yaw = JointTarget("wrist_yaw", args.wrist_yaw_key, 0, -args.safe_wrist_yaw, args.safe_wrist_yaw, args.max_step_wrist)
-        wrist_roll = JointTarget("wrist_roll", args.wrist_roll_key, 0, -args.safe_wrist_roll, args.safe_wrist_roll, args.max_step_wrist_roll)
+        pan = JointTarget("pan", args.pan_key, 0, -args.safe_pan, args.safe_pan, args.max_step_arm, warning_margin=8.0*scale)
+        lift = JointTarget("lift", args.lift_key, 0, -args.safe_lift, args.safe_lift, args.max_step_arm, warning_margin=6.0*scale)
+        elbow = JointTarget("elbow", args.elbow_key, 0, -args.safe_elbow, args.safe_elbow, args.max_step_arm, warning_margin=6.0*scale)
+        wrist_flex = JointTarget("wrist_flex", args.wrist_flex_key, 0, -args.safe_wrist_flex, args.safe_wrist_flex, args.max_step_wrist, warning_margin=4.0*scale)
+        wrist_yaw = JointTarget("wrist_yaw", args.wrist_yaw_key, 0, -args.safe_wrist_yaw, args.safe_wrist_yaw, args.max_step_wrist, warning_margin=4.0*scale)
+        wrist_roll = JointTarget("wrist_roll", args.wrist_roll_key, 0, -args.safe_wrist_roll, args.safe_wrist_roll, args.max_step_wrist_roll, warning_margin=2.0*scale)
         gripper_ctrl = None
 
     ctrl = FullArmController(
@@ -568,6 +687,7 @@ def main() -> None:
     # 使用 monotonic，不受系统时间修改影响
     last_packet_time: Optional[float] = None
     last_send = 0.0
+    last_limit_log_time = 0.0
 
     # 上一帧是否真正启用了机械臂控制
     previous_enabled = False
@@ -672,6 +792,11 @@ def main() -> None:
             enable_val = get_float(latest_payload, enable_key, 0.0)
             raw_enabled = enable_val >= args.enable_threshold
 
+            #每秒打印一次限位状态
+            if time.monotonic() - last_limit_log_time >= 1.0:
+                            ctrl.print_limit_state()
+                            last_limit_log_time = time.monotonic()
+
             # ============================================================
             # 3. UDP 超时恢复后的重新解锁
             # ============================================================
@@ -769,6 +894,10 @@ def main() -> None:
 
             robot.send_action(action)
 
+            if time.monotonic() - last_limit_log_time >= 1.0:
+                ctrl.print_limit_state()
+                last_limit_log_time = time.monotonic()
+
             previous_enabled = enabled
 
             grip_text = ""
@@ -784,7 +913,7 @@ def main() -> None:
             f"pos=({hand_pos[0]:.3f},{hand_pos[1]:.3f},{hand_pos[2]:.3f}) "
             f"euler=({euler[0]:.3f},{euler[1]:.3f},{euler[2]:.3f}) "
             f"{ctrl.debug()}{grip_text}"
-        )
+            )
 
     except KeyboardInterrupt:
         print("\n[EXIT] KeyboardInterrupt")
