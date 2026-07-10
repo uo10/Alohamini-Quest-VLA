@@ -58,6 +58,9 @@ import json
 import math
 import socket
 import time
+import subprocess
+import sys
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -512,12 +515,88 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--print-keys", action="store_true")
+    parser.add_argument(
+    "--reset-on-start",
+    action="store_true",
+    help="启动 Quest 控制前，先调用初始位脚本缓慢复位右臂",
+    )
+
+    parser.add_argument(
+        "--reset-duration",
+        type=float,
+        default=6.0,
+        help="右臂复位到初始位所需时间，单位为秒",
+    )
 
     return parser.parse_args()
 
+def run_initial_pose_reset(args) -> bool:
+    """在 Quest 控制启动前调用现有的右臂初始位复位脚本。"""
+
+    if not args.reset_on_start:
+        return False
+
+    if args.dry_run:
+        print("[RESET] dry-run 模式，跳过真机初始位复位")
+        return False
+
+    reset_script = Path(__file__).with_name(
+        "right_arm_initial_pose.py"
+    )
+
+    if not reset_script.exists():
+        raise FileNotFoundError(
+            f"找不到初始位复位脚本：{reset_script}"
+        )
+
+    print()
+    print("=" * 60)
+    print("[RESET] 即将把右机械臂缓慢移动到预设初始位")
+    print("[RESET] 请确认机械臂周围没有障碍物")
+    print("[RESET] 请松开 Quest 右手柄 Grip")
+    print("[RESET] 请确保有人能够随时断电")
+    print("=" * 60)
+
+    confirm = input("确认开始复位？输入 y 后回车：").strip().lower()
+
+    if confirm not in {"y", "yes"}:
+        print("[RESET] 用户取消复位，程序退出")
+        raise SystemExit(0)
+
+    command = [
+        sys.executable,
+        str(reset_script),
+        "--reset",
+        "--duration",
+        str(args.reset_duration),
+        "--fps",
+        str(args.fps),
+    ]
+
+    print(f"[RESET] 执行命令：{' '.join(command)}")
+
+    try:
+        subprocess.run(
+            command,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"初始位复位脚本执行失败，退出码：{exc.returncode}"
+        ) from exc
+
+    # 等待旧脚本断开与 Host 的连接
+    time.sleep(0.5)
+
+    print("[RESET] 初始位复位完成")
+    print("[RESET] 后续必须先松开 Grip，才能重新使能 Quest 控制")
+
+    return True
 
 def main() -> None:
     args = parse_args()
+
+    reset_completed = run_initial_pose_reset(args)
 
     prefix = "r" if args.hand == "right" else "l"
     enable_key = args.enable_key or f"{prefix}_grip"
@@ -695,6 +774,8 @@ def main() -> None:
     # UDP 超时后锁定，必须先松开 grip，才能重新控制
     timeout_latched = False
     timeout_reported = False
+    must_release_after_reset = reset_completed
+    reset_wait_reported = False
 
     try:
         while True:
@@ -819,7 +900,66 @@ def main() -> None:
                     )
             else:
                 enabled = raw_enabled
+            ##在正常控制前拦截Grip
+            if args.dry_run:
+                # dry-run 只更新控制器、打印日志，不访问真机
+                ctrl.update(hand_pos, euler, enabled)
 
+                if now - last_limit_log_time >= 1.0:
+                    ctrl.print_limit_state()
+                    last_limit_log_time = now
+
+                time.sleep(period)
+                continue
+
+            # 从这里开始均为真机流程
+            assert robot is not None
+
+            obs = robot.get_observation()
+            if must_release_after_reset:
+                # 始终将控制器目标同步到机器人当前实际位置
+                ctrl.hold_from_observation(obs)
+
+                if enabled:
+                    if not reset_wait_reported:
+                        print(
+                            "[SAFETY][WAIT_RELEASE_AFTER_RESET] "
+                            "复位已完成，但 Grip 仍处于按下状态；"
+                            "请先松开 Grip"
+                        )
+                        reset_wait_reported = True
+
+                    # 发送保持当前位置的动作，不接受手柄运动
+                    if args.dry_run:
+                        print(ctrl.debug())
+                        time.sleep(period)
+                        continue
+
+                    assert robot is not None
+
+                    obs = robot.get_observation()
+                    action = build_safe_action_from_observation(robot, obs)
+                    action.update(ctrl.targets())
+                    robot.send_action(action)
+
+                    previous_enabled = False
+                    continue
+
+                # 检测到 Grip 已经松开，解除复位锁定
+                must_release_after_reset = False
+                reset_wait_reported = False
+                previous_enabled = False
+
+                ctrl.hold_from_observation(obs)
+
+                print(
+                    "[SAFETY][RESET_REARMED] "
+                    "已检测到 Grip 松开，再次按下 Grip 后可开始控制"
+                )
+
+                # 本轮仍不进入控制，下一次按下 Grip 才开始
+                continue
+            
             # ============================================================
             # 4. 获取机器人实际 observation
             # ============================================================
