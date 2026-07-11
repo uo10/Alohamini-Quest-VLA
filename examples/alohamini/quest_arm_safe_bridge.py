@@ -373,56 +373,83 @@ class FullArmController:
         )
 
 
-class GripperController:
-    """
-    可选夹爪控制器。
+@dataclass
+class SafeGripperController:
+    key: str
+    target: float
 
-    默认不用。加 --enable-gripper 后启用。
-    策略较保守：
-    - trigger > threshold：缓慢闭合
-    - trigger <= threshold：保持，不自动张开
-    - 如需张开，可加 --gripper-open-when-release 让松开 trigger 自动张开
-    """
-    def __init__(
-        self,
-        key: str,
-        initial: float,
-        close_limit: float,
-        open_limit: float,
-        close_speed: float,
-        open_speed: float,
-        max_step: float,
-        threshold: float,
-        open_when_release: bool,
-    ) -> None:
-        self.key = key
-        self.target = clamp(float(initial), float(close_limit), float(open_limit))
-        self.close_limit = float(close_limit)
-        self.open_limit = float(open_limit)
-        self.close_speed = float(close_speed)
-        self.open_speed = float(open_speed)
-        self.max_step = float(max_step)
-        self.threshold = float(threshold)
-        self.open_when_release = bool(open_when_release)
-        self.last_time = time.time()
+    open_pos: float
+    close_pos: float
+
+    hard_min: float
+    hard_max: float
+
+    close_step: float
+    open_step: float
+    curve_gamma: float
 
     def update(self, trigger: float) -> None:
-        now = time.time()
-        dt = max(0.001, min(now - self.last_time, 0.2))
-        self.last_time = now
+        """根据 Trigger 模拟量平滑控制夹爪。"""
 
         trigger = clamp(float(trigger), 0.0, 1.0)
 
-        if trigger > self.threshold:
-            delta = -self.close_speed * trigger * dt
-        elif self.open_when_release:
-            delta = self.open_speed * dt
+        # 对机械连杆的非线性进行补偿。
+        # gamma < 1：中前段闭合更多，减小最后一小段 Trigger 的突变。
+        mapped_trigger = trigger ** self.curve_gamma
+
+        desired = (
+            self.open_pos
+            + mapped_trigger * (self.close_pos - self.open_pos)
+        )
+
+        desired = clamp(
+            desired,
+            self.hard_min,
+            self.hard_max,
+        )
+
+        delta = desired - self.target
+
+        # 当前实测：数值减小表示闭合
+        if delta < 0:
+            max_step = self.close_step
         else:
-            delta = 0.0
+            max_step = self.open_step
 
-        delta = clamp(delta, -self.max_step, self.max_step)
-        self.target = clamp(self.target + delta, self.close_limit, self.open_limit)
+        delta = clamp(
+            delta,
+            -max_step,
+            max_step,
+        )
 
+        self.target = clamp(
+            self.target + delta,
+            self.hard_min,
+            self.hard_max,
+        )
+
+    def hold_from_observation(
+        self,
+        obs: Dict[str, Any],
+    ) -> None:
+        """将目标同步为夹爪当前真实位置。"""
+
+        if self.key not in obs:
+            return
+
+        self.target = clamp(
+            float(obs[self.key]),
+            self.hard_min,
+            self.hard_max,
+        )
+
+    def debug(self) -> str:
+        return (
+            f"key={self.key}, "
+            f"target={self.target:.3f}, "
+            f"range=[{self.hard_min:.3f},"
+            f"{self.hard_max:.3f}]"
+        )
 
 def make_joint(
     obs: Dict[str, Any],
@@ -503,32 +530,19 @@ def parse_args() -> argparse.Namespace:
 
     # 可选夹爪
     parser.add_argument("--enable-gripper", action="store_true")
-    # 注意：由于你确认源码映射反了，实际 gripper 默认用 arm_right_wrist_roll.pos
-    parser.add_argument("--gripper-key", default="arm_right_wrist_roll.pos")
-    parser.add_argument("--gripper-trigger-key", default="r_trigger")
-    parser.add_argument("--gripper-close-limit", type=float, default=10.0)
-    parser.add_argument("--gripper-open-limit", type=float, default=60.0)
-    parser.add_argument("--gripper-close-speed", type=float, default=8.0)
-    parser.add_argument("--gripper-open-speed", type=float, default=15.0)
-    parser.add_argument("--gripper-max-step", type=float, default=1.0)
-    parser.add_argument("--gripper-threshold", type=float, default=0.1)
-    parser.add_argument("--gripper-open-when-release", action="store_true")
-
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--print-keys", action="store_true")
-    parser.add_argument(
-    "--reset-on-start",
-    action="store_true",
-    help="启动 Quest 控制前，先调用初始位脚本缓慢复位右臂",
-    )
-
-    parser.add_argument(
-        "--reset-duration",
-        type=float,
-        default=6.0,
-        help="右臂复位到初始位所需时间，单位为秒",
-    )
-
+    parser.add_argument("--reset-on-start", action="store_true", help="启动 Quest 控制前，先调用初始位脚本缓慢复位右臂",)
+    parser.add_argument("--reset-duration", type=float, default=6.0, help="右臂复位到初始位所需时间，单位为秒",)
+    parser.add_argument("--gripper-key", default="arm_right_wrist_roll.pos", help="实际夹爪对应的动作键",)
+    parser.add_argument("--gripper-trigger-key", default="r_trigger", help="控制夹爪开合的 Quest Trigger 字段",)
+    parser.add_argument("--gripper-open-pos", type=float, default=60.0, help="夹爪安全张开位置",)
+    parser.add_argument("--gripper-close-pos", type=float, default=-15.0, help="夹爪安全闭合位置",)
+    parser.add_argument("--gripper-hard-min", type=float, default=-16.0, help="夹爪软件硬下限",)
+    parser.add_argument("--gripper-hard-max", type=float, default=62.0, help="夹爪软件硬上限",)
+    parser.add_argument("--gripper-close-step", type=float, default=0.35, help="每个控制周期夹爪闭合的最大变化量",)
+    parser.add_argument("--gripper-open-step", type=float, default=0.60, help="每个控制周期夹爪张开的最大变化量",)
+    parser.add_argument("--gripper-curve-gamma", type=float, default=1.0, help=("夹爪 Trigger 曲线指数；""1.0 为线性，小于 1.0 会让夹爪在前半程闭合得更多"),)
     return parser.parse_args()
 
 def run_initial_pose_reset(args) -> bool:
@@ -639,8 +653,7 @@ def hold_current_pose(
     ctrl.hold_from_observation(obs)
 
     if args.enable_gripper and gripper_ctrl is not None:
-        if gripper_ctrl.key in obs:
-            gripper_ctrl.target = float(obs[gripper_ctrl.key])
+        gripper_ctrl.hold_from_observation(obs)
 
     action = build_safe_action_from_observation(robot, obs)
 
@@ -774,18 +787,43 @@ def main() -> None:
         )
 
         gripper_ctrl = None
-        if args.enable_gripper:
-            gripper_ctrl = GripperController(
-                key=args.gripper_key,
-                initial=float(obs[args.gripper_key]),
-                close_limit=args.gripper_close_limit,
-                open_limit=args.gripper_open_limit,
-                close_speed=args.gripper_close_speed,
-                open_speed=args.gripper_open_speed,
-                max_step=args.gripper_max_step,
-                threshold=args.gripper_threshold,
-                open_when_release=args.gripper_open_when_release,
+
+    if args.enable_gripper:
+        if args.gripper_key not in obs:
+            raise RuntimeError(
+                "找不到夹爪 observation key："
+                f"{args.gripper_key}"
             )
+
+        initial_gripper_pos = float(
+            obs[args.gripper_key]
+        )
+
+        gripper_ctrl = SafeGripperController(
+            key=args.gripper_key,
+            target=clamp(
+                initial_gripper_pos,
+                args.gripper_hard_min,
+                args.gripper_hard_max,
+            ),
+            open_pos=args.gripper_open_pos,
+            close_pos=args.gripper_close_pos,
+            hard_min=args.gripper_hard_min,
+            hard_max=args.gripper_hard_max,
+            close_step=args.gripper_close_step,
+            open_step=args.gripper_open_step,
+            curve_gamma=args.gripper_curve_gamma,
+        )
+
+        print(
+            "[INIT][GRIPPER] "
+            f"key={gripper_ctrl.key}, "
+            f"current={initial_gripper_pos:.3f}, "
+            f"open={gripper_ctrl.open_pos:.3f}, "
+            f"close={gripper_ctrl.close_pos:.3f}, "
+            f"hard_range=[{gripper_ctrl.hard_min:.3f}, "
+            f"{gripper_ctrl.hard_max:.3f}]"
+        )
     else:
         pan = JointTarget("pan", args.pan_key, 0, -args.safe_pan, args.safe_pan, args.max_step_arm, warning_margin=8.0*scale)
         lift = JointTarget("lift", args.lift_key, 0, -args.safe_lift, args.safe_lift, args.max_step_arm, warning_margin=6.0*scale)
@@ -1095,6 +1133,26 @@ def main() -> None:
             # 10. 进入正常控制状态
             # ============================================================
             enabled = raw_enabled
+            # 每轮都初始化，避免 Grip 未使能时变量没有赋值
+            trigger_val = 0.0
+            mapped_trigger_val = 0.0
+
+            if args.enable_gripper and gripper_ctrl is not None:
+                trigger_val = get_float(
+                    latest_payload,
+                    args.gripper_trigger_key,
+                    0.0,
+                )
+
+                trigger_val = clamp(
+                    float(trigger_val),
+                    0.0,
+                    1.0,
+                )
+
+                mapped_trigger_val = (
+                    trigger_val ** args.gripper_curve_gamma
+                )
 
             # ============================================================
             # 11. dry-run 流程
@@ -1169,23 +1227,15 @@ def main() -> None:
                     args.enable_gripper
                     and gripper_ctrl is not None
                 ):
-                    trigger_val = get_float(
-                        latest_payload,
-                        args.gripper_trigger_key,
-                        0.0,
-                    )
-
-                    gripper_ctrl.update(
-                        trigger_val
-                    )
+                    gripper_ctrl.update(trigger_val)
 
             else:
-                # 清空手柄参考，不改变冻结后的关节目标
                 ctrl.update(
                     hand_pos,
                     euler,
                     False,
                 )
+                    
 
             # ============================================================
             # 14. 构造并发送动作
@@ -1228,6 +1278,8 @@ def main() -> None:
             ):
                 grip_text = (
                     f", gripper={gripper_ctrl.target:.3f}"
+                    f", mapped_trigger={mapped_trigger_val:.3f}"
+                    f", gripper_target={gripper_ctrl.target:.3f}"
                 )
 
             print(
