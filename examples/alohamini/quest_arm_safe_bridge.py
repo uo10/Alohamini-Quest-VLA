@@ -683,7 +683,7 @@ def main() -> None:
     print(f"[CTRL] pos_scale={args.pos_scale}, rot_scale={args.rot_scale}, fps={args.fps}")
 
     robot = None
-    scale=0.8#警戒区域缩放系数
+    scale=0.5#警戒区域缩放系数
 
     if not args.dry_run:
         cfg = make_robot_config(args.remote_ip, args.robot_model)
