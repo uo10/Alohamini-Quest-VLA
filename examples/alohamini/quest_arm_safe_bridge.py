@@ -456,6 +456,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--listen-host", default="0.0.0.0")
     parser.add_argument("--listen-port", type=int, default=5005)
     parser.add_argument("--udp-timeout", type=float, default=0.5, help="超过该秒数未收到 Quest UDP 数据时进入安全停止",)
+    parser.add_argument("--estop-file", default="/tmp/alohamini_estop", help="该文件存在时触发软件急停，并锁存到程序重启",)
     parser.add_argument("--remote-ip", default="127.0.0.1")
     parser.add_argument("--robot-model", default="alohamini2")
 
@@ -593,6 +594,61 @@ def run_initial_pose_reset(args) -> bool:
 
     return True
 
+def get_observation_or_fail(robot):
+    """读取机器人状态；通信异常时立即退出控制程序。"""
+    try:
+        return robot.get_observation()
+    except Exception as exc:
+        print(
+            "[SAFETY][HOST_FAULT] "
+            f"读取机器人状态失败：{type(exc).__name__}: {exc}"
+        )
+        print(
+            "[SAFETY][HOST_FAULT] "
+            "停止 Quest 控制，请检查 Host 后重新启动程序"
+        )
+        raise SystemExit(1) from exc
+
+def send_action_or_fail(robot, action) -> None:
+    """发送动作；通信异常时立即退出控制程序。"""
+    try:
+        send_action_or_fail(robot, action)
+    except Exception as exc:
+        print(
+            "[SAFETY][HOST_FAULT] "
+            f"发送机器人动作失败：{type(exc).__name__}: {exc}"
+        )
+        print(
+            "[SAFETY][HOST_FAULT] "
+            "停止 Quest 控制，请检查 Host 后重新启动程序"
+        )
+        raise SystemExit(1) from exc
+
+def hold_current_pose(
+    robot,
+    obs,
+    ctrl,
+    gripper_ctrl,
+    args,
+) -> None:
+    """把所有受控目标同步到机器人当前实际位置并发送保持动作。"""
+
+    ctrl.hold_from_observation(obs)
+
+    if args.enable_gripper and gripper_ctrl is not None:
+        if gripper_ctrl.key in obs:
+            gripper_ctrl.target = float(obs[gripper_ctrl.key])
+
+    action = build_safe_action_from_observation(robot, obs)
+
+    for key, value in ctrl.targets().items():
+        action[key] = float(value)
+
+    if args.enable_gripper and gripper_ctrl is not None:
+        action[gripper_ctrl.key] = float(gripper_ctrl.target)
+
+    send_action_or_fail(robot, action)
+
 def main() -> None:
     args = parse_args()
 
@@ -632,7 +688,7 @@ def main() -> None:
         print("[ROBOT] Connecting to LeKiwi host...")
         robot.connect()
         print("[ROBOT] Connected.")
-        obs = robot.get_observation()
+        obs = get_observation_or_fail(robot)        
 
         if args.print_keys:
             print("\n=== ACTION FEATURES ===")
@@ -771,91 +827,153 @@ def main() -> None:
     # 上一帧是否真正启用了机械臂控制
     previous_enabled = False
 
-    # UDP 超时后锁定，必须先松开 grip，才能重新控制
+    # UDP 超时锁
     timeout_latched = False
     timeout_reported = False
+    timeout_wait_reported = False
+
+    # 启动复位后的 Grip 释放锁
     must_release_after_reset = reset_completed
     reset_wait_reported = False
 
+    # 软件急停锁
+    estop_file = Path(args.estop_file)
+    estop_latched = False
+    estop_reported = False
+
+    last_limit_log_time = 0.0
+
+
     try:
         while True:
+            # ============================================================
+            # 1. 接收最新 UDP 数据
+            # ============================================================
             try:
                 data, addr = sock.recvfrom(65535)
                 payload = json.loads(data.decode("utf-8"))
+
                 if isinstance(payload, dict):
                     latest_payload = payload
                     latest_addr = addr
-                    last_packet_time=time.monotonic()
+                    last_packet_time = time.monotonic()
+
             except socket.timeout:
                 pass
+
             except Exception as exc:
                 print("[UDP][WARN]", exc)
-                continue
-
-                      # 还从未收到过 Quest 数据
-            if latest_payload is None or last_packet_time is None:
-                continue
 
             now = time.monotonic()
 
-            # 控制循环限频
+            # ============================================================
+            # 2. 控制循环限频
+            # ============================================================
             if now - last_send < period:
                 continue
+
             last_send = now
 
             # ============================================================
-            # 1. UDP 超时检测
+            # 3. 最高优先级：检测并锁存软件急停
             # ============================================================
-            udp_timeout = (now - last_packet_time) > args.udp_timeout
+            if estop_file.exists():
+                estop_latched = True
 
-            if udp_timeout:
-                timeout_latched = True
+            # 真机模式下，每轮只读取一次 observation
+            obs = None
 
-                if not timeout_reported:
-                    print(
-                        f"[SAFETY][UDP_TIMEOUT] "
-                        f"No Quest packet for {now - last_packet_time:.3f}s. "
-                        "Freezing arm at current observation."
-                    )
-                    timeout_reported = True
+            if not args.dry_run:
+                assert robot is not None
+                obs = get_observation_or_fail(robot)
 
-                # dry-run 时没有机器人 observation
+            # ============================================================
+            # 4. 处理软件急停
+            # ============================================================
+            if estop_latched:
+                if not estop_reported:
+                    print()
+                    print("=" * 60)
+                    print("[SAFETY][ESTOP] 软件急停已触发")
+                    print(f"[SAFETY][ESTOP] 触发文件：{estop_file}")
+                    print("[SAFETY][ESTOP] 控制已锁存")
+                    print("[SAFETY][ESTOP] 必须重启 safe_bridge 才能恢复")
+                    print("=" * 60)
+
+                    estop_reported = True
+
                 if args.dry_run:
                     ctrl.update(
                         pos=(0.0, 0.0, 0.0),
                         euler=(0.0, 0.0, 0.0),
                         enabled=False,
                     )
-                    previous_enabled = False
-                    continue
+                else:
+                    assert robot is not None
+                    assert obs is not None
 
-                assert robot is not None
-
-                # 获取此刻机械臂真实位置
-                obs = robot.get_observation()
-
-                # 将控制器内部目标同步为真实位置
-                ctrl.hold_from_observation(obs)
-
-                # 夹爪也冻结在当前实际位置
-                if args.enable_gripper and gripper_ctrl is not None:
-                    if gripper_ctrl.key in obs:
-                        gripper_ctrl.target = float(obs[gripper_ctrl.key])
-
-                # 以当前 observation 构造 action：
-                # 所有关节保持当前位置，底盘速度自动清零
-                action = build_safe_action_from_observation(robot, obs)
-
-                robot.send_action(action)
+                    hold_current_pose(
+                        robot,
+                        obs,
+                        ctrl,
+                        gripper_ctrl,
+                        args,
+                    )
 
                 previous_enabled = False
                 continue
 
-            # 当前 UDP 已恢复
+            # ============================================================
+            # 5. 还从未收到 Quest 数据
+            # ============================================================
+            if latest_payload is None or last_packet_time is None:
+                continue
+
+            # ============================================================
+            # 6. UDP 超时检测
+            # ============================================================
+            udp_timeout = (
+                now - last_packet_time
+            ) > args.udp_timeout
+
+            if udp_timeout:
+                timeout_latched = True
+                timeout_wait_reported = False
+
+                if not timeout_reported:
+                    print(
+                        "[SAFETY][UDP_TIMEOUT] "
+                        f"超过 {now - last_packet_time:.3f}s "
+                        "未收到 Quest 数据，冻结机械臂"
+                    )
+                    timeout_reported = True
+
+                if args.dry_run:
+                    ctrl.update(
+                        pos=(0.0, 0.0, 0.0),
+                        euler=(0.0, 0.0, 0.0),
+                        enabled=False,
+                    )
+                else:
+                    assert robot is not None
+                    assert obs is not None
+
+                    hold_current_pose(
+                        robot,
+                        obs,
+                        ctrl,
+                        gripper_ctrl,
+                        args,
+                    )
+
+                previous_enabled = False
+                continue
+
+            # UDP 当前已经恢复
             timeout_reported = False
 
             # ============================================================
-            # 2. 解析当前 Quest 数据
+            # 7. 解析 Quest 数据
             # ============================================================
             hand_pos = (
                 get_float(latest_payload, x_key, 0.0),
@@ -870,107 +988,129 @@ def main() -> None:
 
             euler = quat_to_euler(qx, qy, qz, qw)
 
-            enable_val = get_float(latest_payload, enable_key, 0.0)
-            raw_enabled = enable_val >= args.enable_threshold
+            enable_val = get_float(
+                latest_payload,
+                enable_key,
+                0.0,
+            )
 
-            #每秒打印一次限位状态
-            if time.monotonic() - last_limit_log_time >= 1.0:
-                            ctrl.print_limit_state()
-                            last_limit_log_time = time.monotonic()
+            raw_enabled = (
+                enable_val >= args.enable_threshold
+            )
 
             # ============================================================
-            # 3. UDP 超时恢复后的重新解锁
+            # 8. UDP 恢复后的 Grip 释放锁
             # ============================================================
             if timeout_latched:
                 if raw_enabled:
-                    # 超时时如果 grip 一直按着，禁止立刻恢复
-                    enabled = False
-                    print(
-                        "[SAFETY][WAIT_RELEASE] "
-                        "UDP recovered, but grip is still pressed. "
-                        "Release grip before re-enabling control."
-                    )
+                    if not timeout_wait_reported:
+                        print(
+                            "[SAFETY][WAIT_RELEASE] "
+                            "UDP 已恢复，但 Grip 仍处于按下状态；"
+                            "请先松开 Grip"
+                        )
+                        timeout_wait_reported = True
+
                 else:
-                    # 检测到 grip 已松开，解除超时锁定
                     timeout_latched = False
-                    enabled = False
+                    timeout_wait_reported = False
+
                     print(
                         "[SAFETY][REARMED] "
-                        "Grip released. Press grip again to resume control."
+                        "已检测到 Grip 松开；"
+                        "再次按下后才能恢复控制"
                     )
-            else:
-                enabled = raw_enabled
-            ##在正常控制前拦截Grip
+
+                # 无论 Grip 是否已经松开，本轮均保持当前位置
+                if args.dry_run:
+                    ctrl.update(
+                        hand_pos,
+                        euler,
+                        False,
+                    )
+                else:
+                    assert robot is not None
+                    assert obs is not None
+
+                    hold_current_pose(
+                        robot,
+                        obs,
+                        ctrl,
+                        gripper_ctrl,
+                        args,
+                    )
+
+                previous_enabled = False
+                continue
+
+            # ============================================================
+            # 9. 启动复位后的 Grip 释放锁
+            # ============================================================
+            if must_release_after_reset:
+                if raw_enabled:
+                    if not reset_wait_reported:
+                        print(
+                            "[SAFETY][WAIT_RELEASE_AFTER_RESET] "
+                            "复位已经完成，但 Grip 仍处于按下状态；"
+                            "请先松开 Grip"
+                        )
+                        reset_wait_reported = True
+
+                else:
+                    must_release_after_reset = False
+                    reset_wait_reported = False
+
+                    print(
+                        "[SAFETY][RESET_REARMED] "
+                        "已检测到 Grip 松开；"
+                        "再次按下 Grip 后可开始控制"
+                    )
+
+                # 复位锁处理期间始终保持当前位置
+                if args.dry_run:
+                    ctrl.update(
+                        hand_pos,
+                        euler,
+                        False,
+                    )
+                else:
+                    assert robot is not None
+                    assert obs is not None
+
+                    hold_current_pose(
+                        robot,
+                        obs,
+                        ctrl,
+                        gripper_ctrl,
+                        args,
+                    )
+
+                previous_enabled = False
+                continue
+
+            # ============================================================
+            # 10. 进入正常控制状态
+            # ============================================================
+            enabled = raw_enabled
+
+            # ============================================================
+            # 11. dry-run 流程
+            # ============================================================
             if args.dry_run:
-                # dry-run 只更新控制器、打印日志，不访问真机
-                ctrl.update(hand_pos, euler, enabled)
+                ctrl.update(
+                    hand_pos,
+                    euler,
+                    enabled,
+                )
 
                 if now - last_limit_log_time >= 1.0:
                     ctrl.print_limit_state()
                     last_limit_log_time = now
 
-                time.sleep(period)
-                continue
-
-            # 从这里开始均为真机流程
-            assert robot is not None
-
-            obs = robot.get_observation()
-            if must_release_after_reset:
-                # 始终将控制器目标同步到机器人当前实际位置
-                ctrl.hold_from_observation(obs)
-
-                if enabled:
-                    if not reset_wait_reported:
-                        print(
-                            "[SAFETY][WAIT_RELEASE_AFTER_RESET] "
-                            "复位已完成，但 Grip 仍处于按下状态；"
-                            "请先松开 Grip"
-                        )
-                        reset_wait_reported = True
-
-                    # 发送保持当前位置的动作，不接受手柄运动
-                    if args.dry_run:
-                        print(ctrl.debug())
-                        time.sleep(period)
-                        continue
-
-                    assert robot is not None
-
-                    obs = robot.get_observation()
-                    action = build_safe_action_from_observation(robot, obs)
-                    action.update(ctrl.targets())
-                    robot.send_action(action)
-
-                    previous_enabled = False
-                    continue
-
-                # 检测到 Grip 已经松开，解除复位锁定
-                must_release_after_reset = False
-                reset_wait_reported = False
-                previous_enabled = False
-
-                ctrl.hold_from_observation(obs)
-
-                print(
-                    "[SAFETY][RESET_REARMED] "
-                    "已检测到 Grip 松开，再次按下 Grip 后可开始控制"
-                )
-
-                # 本轮仍不进入控制，下一次按下 Grip 才开始
-                continue
-            
-            # ============================================================
-            # 4. 获取机器人实际 observation
-            # ============================================================
-            if args.dry_run:
-                ctrl.update(hand_pos, euler, enabled)
-
                 print(
                     f"[DRY] from={latest_addr} "
                     f"enabled={enabled} "
                     f"raw_enabled={raw_enabled} "
-                    f"udp_timeout={udp_timeout} "
                     f"enable={enable_val:.3f} "
                     f"pos=({hand_pos[0]:.3f},"
                     f"{hand_pos[1]:.3f},"
@@ -984,75 +1124,124 @@ def main() -> None:
                 previous_enabled = enabled
                 continue
 
+            # 从这里开始均为真机流程
             assert robot is not None
-            obs = robot.get_observation()
+            assert obs is not None
 
             # ============================================================
-            # 5. grip 从按下变成松开：冻结实际位置
+            # 12. Grip 从按下变成松开：冻结实际位置
             # ============================================================
-            grip_released = previous_enabled and not enabled
+            grip_released = (
+                previous_enabled and not enabled
+            )
 
             if grip_released:
                 ctrl.hold_from_observation(obs)
 
-                if args.enable_gripper and gripper_ctrl is not None:
-                    if gripper_ctrl.key in obs:
-                        gripper_ctrl.target = float(obs[gripper_ctrl.key])
+                if (
+                    args.enable_gripper
+                    and gripper_ctrl is not None
+                    and gripper_ctrl.key in obs
+                ):
+                    gripper_ctrl.target = float(
+                        obs[gripper_ctrl.key]
+                    )
 
                 print(
                     "[SAFETY][GRIP_RELEASED] "
-                    "Arm targets synchronized to current observation."
+                    "机械臂目标已同步到当前实际位置"
                 )
 
             # ============================================================
-            # 6. 更新机械臂控制目标
+            # 13. 更新控制目标
             # ============================================================
             if enabled:
-                ctrl.update(hand_pos, euler, True)
+                ctrl.update(
+                    hand_pos,
+                    euler,
+                    True,
+                )
 
-                # 夹爪建议只在机械臂被使能时更新
-                if args.enable_gripper and gripper_ctrl is not None:
+                if (
+                    args.enable_gripper
+                    and gripper_ctrl is not None
+                ):
                     trigger_val = get_float(
                         latest_payload,
                         args.gripper_trigger_key,
                         0.0,
                     )
-                    gripper_ctrl.update(trigger_val)
+
+                    gripper_ctrl.update(
+                        trigger_val
+                    )
+
             else:
-                # 清空手柄参考，但不改变已经冻结的关节目标
-                ctrl.update(hand_pos, euler, False)
+                # 清空手柄参考，不改变冻结后的关节目标
+                ctrl.update(
+                    hand_pos,
+                    euler,
+                    False,
+                )
 
-            # 基于当前实际 observation 构造安全 action
-            action = build_safe_action_from_observation(robot, obs)
+            # ============================================================
+            # 14. 构造并发送动作
+            # ============================================================
+            action = build_safe_action_from_observation(
+                robot,
+                obs,
+            )
 
-            # 用控制器目标覆盖右臂相关关节
-            for key, val in ctrl.targets().items():
-                action[key] = float(val)
+            for key, value in ctrl.targets().items():
+                action[key] = float(value)
 
-            if args.enable_gripper and gripper_ctrl is not None:
-                action[gripper_ctrl.key] = float(gripper_ctrl.target)
+            if (
+                args.enable_gripper
+                and gripper_ctrl is not None
+            ):
+                action[gripper_ctrl.key] = float(
+                    gripper_ctrl.target
+                )
 
-            robot.send_action(action)
+            send_action_or_fail(
+                robot,
+                action,
+            )
 
-            if time.monotonic() - last_limit_log_time >= 1.0:
+            # ============================================================
+            # 15. 周期日志
+            # ============================================================
+            if now - last_limit_log_time >= 1.0:
                 ctrl.print_limit_state()
-                last_limit_log_time = time.monotonic()
+                last_limit_log_time = now
 
             previous_enabled = enabled
 
             grip_text = ""
-            if args.enable_gripper and gripper_ctrl is not None:
-                grip_text = f", gripper={gripper_ctrl.target:.3f}"
+
+            if (
+                args.enable_gripper
+                and gripper_ctrl is not None
+            ):
+                grip_text = (
+                    f", gripper={gripper_ctrl.target:.3f}"
+                )
 
             print(
-            f"[SEND] from={latest_addr} "
-            f"enabled={enabled} "
-            f"raw_enabled={raw_enabled} "
-            f"timeout_latched={timeout_latched} "
-            f"enable={enable_val:.3f} "
-            f"pos=({hand_pos[0]:.3f},{hand_pos[1]:.3f},{hand_pos[2]:.3f}) "
-            f"euler=({euler[0]:.3f},{euler[1]:.3f},{euler[2]:.3f}) "
-            f"{ctrl.debug()}{grip_text}"
+                f"[SEND] from={latest_addr} "
+                f"enabled={enabled} "
+                f"raw_enabled={raw_enabled} "
+                f"timeout_latched={timeout_latched} "
+                f"estop={estop_latched} "
+                f"enable={enable_val:.3f} "
+                f"pos=({hand_pos[0]:.3f},"
+                f"{hand_pos[1]:.3f},"
+                f"{hand_pos[2]:.3f}) "
+                f"euler=({euler[0]:.3f},"
+                f"{euler[1]:.3f},"
+                f"{euler[2]:.3f}) "
+                f"{ctrl.debug()}"
+                f"{grip_text}"
             )
 
     except KeyboardInterrupt:
