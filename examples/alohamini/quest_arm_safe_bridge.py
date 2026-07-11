@@ -610,9 +610,12 @@ def get_observation_or_fail(robot):
         raise SystemExit(1) from exc
 
 def send_action_or_fail(robot, action) -> None:
-    """发送动作；通信异常时立即退出控制程序。"""
+    """发送动作；机器人通信异常时停止控制程序。"""
     try:
-        send_action_or_fail(robot, action)
+        robot.send_action(action)
+    except RecursionError:
+        # 编程错误，不应该伪装成 Host 通信故障
+        raise
     except Exception as exc:
         print(
             "[SAFETY][HOST_FAULT] "
