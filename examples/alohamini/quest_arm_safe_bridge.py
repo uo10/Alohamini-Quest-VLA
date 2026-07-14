@@ -613,8 +613,13 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--print-keys", action="store_true")
-    parser.add_argument("--reset-on-start", action="store_true")
-    parser.add_argument("--reset-duration", type=float, default=6.0)
+    parser.add_argument("--reset-on-start", action="store_true", help="启动 Quest 控制前，缓慢复位当前 hand 对应的机械臂",)
+    parser.add_argument(
+    "--reset-duration",
+    type=float,
+    default=8.0,
+    help="机械臂复位到初始位所需时间，单位为秒",
+    )
     parser.add_argument(
         "--startup-release-seconds",
         type=float,
@@ -669,31 +674,60 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ValueError("夹爪开合步长必须大于 0")
 
 
-def run_initial_pose_reset(args: argparse.Namespace) -> None:
+def run_initial_pose_reset(
+    args: argparse.Namespace,
+) -> bool:
     if not args.reset_on_start:
-        return
-
-    if args.hand != "right":
-        raise RuntimeError(
-            "当前只有右臂初始位脚本。左臂测试请移除 --reset-on-start。"
-        )
+        return False
 
     if args.dry_run:
-        print("[RESET] dry-run 模式，跳过真机复位")
-        return
+        print(
+            "[RESET] safe_bridge 处于 dry-run，"
+            "跳过真机初始位复位"
+        )
+        return False
 
-    reset_script = Path(__file__).with_name("right_arm_initial_pose.py")
+    script_name = {
+        "right": "right_arm_initial_pose.py",
+        "left": "left_arm_initial_pose.py",
+    }[args.hand]
+
+    side_name = {
+        "right": "右",
+        "left": "左",
+    }[args.hand]
+
+    reset_script = Path(__file__).with_name(
+        script_name
+    )
+
     if not reset_script.exists():
-        raise FileNotFoundError(f"找不到复位脚本：{reset_script}")
+        raise FileNotFoundError(
+            f"找不到{side_name}臂初始位复位脚本："
+            f"{reset_script}"
+        )
 
-    print("=" * 68)
-    print("[RESET] 即将缓慢复位右臂")
-    print("[RESET] 请清空机械臂周围区域、松开 Grip，并准备随时断电")
-    print("=" * 68)
+    print()
+    print("=" * 60)
+    print(
+        f"[RESET] 即将把{side_name}机械臂"
+        "缓慢移动到预设初始位"
+    )
+    print("[RESET] 请确认机械臂周围没有障碍物")
+    print(
+        f"[RESET] 请松开 Quest "
+        f"{side_name}手柄 Grip"
+    )
+    print("[RESET] 请确保有人能够随时断电")
+    print("=" * 60)
 
-    confirmation = input("确认开始复位？输入 y 后回车：").strip().lower()
-    if confirmation not in {"y", "yes"}:
-        raise SystemExit("[RESET] 用户取消复位")
+    confirm = input(
+        "确认开始复位？输入 y 后回车："
+    ).strip().lower()
+
+    if confirm not in {"y", "yes"}:
+        print("[RESET] 用户取消复位，程序退出")
+        raise SystemExit(0)
 
     command = [
         sys.executable,
@@ -705,16 +739,46 @@ def run_initial_pose_reset(args: argparse.Namespace) -> None:
         str(args.fps),
     ]
 
+    # 新建的左臂脚本支持连接参数与跳过二次确认。
+    if args.hand == "left":
+        command.extend(
+            [
+                "--remote-ip",
+                str(args.remote_ip),
+                "--robot-model",
+                str(args.robot_model),
+                "--yes",
+            ]
+        )
+
+    print(
+        f"[RESET] 执行命令："
+        f"{' '.join(command)}"
+    )
+
     try:
-        subprocess.run(command, check=True)
+        subprocess.run(
+            command,
+            check=True,
+        )
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(
-            f"初始位复位失败，退出码：{exc.returncode}"
+            f"{side_name}臂初始位复位失败，"
+            f"退出码：{exc.returncode}"
         ) from exc
 
+    # 等待复位脚本释放与 Host 的连接。
     time.sleep(0.5)
-    print("[RESET] 初始位复位完成")
 
+    print(
+        f"[RESET] {side_name}臂初始位复位完成"
+    )
+    print(
+        "[RESET] 后续必须先松开 Grip，"
+        "再次按下后才能使能控制"
+    )
+
+    return True
 
 def get_observation_or_fail(robot: LeKiwiClient) -> Dict[str, Any]:
     try:

@@ -1,0 +1,12 @@
+{
+  "side": "left",
+  "created_at": "2026-07-14 20:05:57",
+  "joint_positions": {
+    "arm_left_shoulder_pan.pos": -6.289076866495037,
+    "arm_left_shoulder_lift.pos": -100.0,
+    "arm_left_elbow_flex.pos": 99.80925131139725,
+    "arm_left_wrist_flex.pos": -0.46398046398046233,
+    "arm_left_wrist_yaw.pos": -33.560864618885105,
+    "arm_left_gripper.pos": 46.91235059760957
+  }
+}
