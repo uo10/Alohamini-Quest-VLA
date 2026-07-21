@@ -54,15 +54,16 @@ python examples/alohamini/quest_arm_full_bridge.py \
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import math
 import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Optional, Tuple
 
 from lerobot.robots.alohamini import LeKiwiClient, LeKiwiClientConfig
 
@@ -217,8 +218,8 @@ def make_arm_side_config(args: argparse.Namespace) -> ArmSideConfig:
         # 左侧真机测试确认同样存在键位交换
         # 实际 wrist_roll 使用 gripper 命名的 key
         # 实际 gripper 使用 wrist_roll 命名的 key
-        default_wrist_roll_key = "arm_left_gripper.pos"
-        default_gripper_key = "arm_left_wrist_roll.pos"
+        default_wrist_roll_key = "arm_left_wrist_roll.pos"
+        default_gripper_key = "arm_left_gripper.pos"
 
     return ArmSideConfig(
         side=side,
@@ -466,6 +467,38 @@ class FullArmController:
 
     def targets(self) -> Dict[str, float]:
         return {joint.key: float(joint.target) for joint in self.joints}
+    
+    def active_targets(self) -> Dict[str, float]:
+        """
+        只返回真正启用的关节。
+
+        sign=0 表示该关节不参与本次控制，
+        不应继续向对应电机重复写入目标。
+        """
+
+        joint_sign_pairs = (
+            (self.pan, self.sign_pan),
+            (self.lift, self.sign_lift),
+            (self.elbow, self.sign_elbow),
+            (
+                self.wrist_flex,
+                self.sign_wrist_flex,
+            ),
+            (
+                self.wrist_yaw,
+                self.sign_wrist_yaw,
+            ),
+            (
+                self.wrist_roll,
+                self.sign_wrist_roll,
+            ),
+        )
+
+        return {
+            joint.key: float(joint.target)
+            for joint, sign in joint_sign_pairs
+            if abs(sign) > 1e-9
+        }
 
     def debug(self) -> str:
         return ", ".join(
@@ -486,46 +519,364 @@ class FullArmController:
 
 @dataclass
 class SafeGripperController:
+    """
+    模拟量非线性夹爪控制器。
+
+    正常运动时完整保留右夹爪的连续映射：
+        mapped = trigger ** curve_gamma
+        desired = open_pos + mapped * (close_pos - open_pos)
+
+    检测到夹爪受阻后，不再继续追逐不可达的 desired：
+    1. 向反方向回退 unload_backoff，快速释放位置误差；
+    2. 进入 COMPLIANT 模式；
+    3. Trigger 继续控制 hold_preload_min ~ hold_preload_max 的小预压力；
+    4. Trigger 明显向反方向移动后，恢复完整范围的位置跟随。
+
+    当前实测约定：夹爪数值减小表示闭合，增大表示张开。
+    """
+
     key: str
     target: float
+
     open_pos: float
     close_pos: float
     hard_min: float
     hard_max: float
+
     close_step: float
     open_step: float
     curve_gamma: float
 
-    def update(self, trigger: float) -> None:
+    # 使用一段时间内的真实位置范围判断是否仍在运动。
+    motion_window: int = 6
+    motion_epsilon: float = 0.15
+
+    # 最终 Trigger 目标与实际位置至少相差多少，才允许判定受阻。
+    block_error_threshold: float = 1.0
+
+    # 受阻后向反方向回退，主动消除位置误差。
+    unload_backoff: float = 1.0
+    unload_frames: int = 4
+    unload_tolerance: float = 0.20
+
+    # COMPLIANT 模式中的最小和最大预压力位置量。
+    hold_preload_min: float = 0.0
+    hold_preload_max: float = 0.15
+
+    # Trigger 请求离开接触点对应位置多少，才解除柔顺状态。
+    release_deadband: float = 1.0
+
+    mode: str = "TRACKING"
+
+    # -1：闭合方向受阻；1：张开方向受阻；0：未受阻。
+    blocked_direction: int = 0
+
+    contact_position: Optional[float] = None
+    contact_mapped_trigger: Optional[float] = None
+    unload_target: Optional[float] = None
+    compliant_anchor: Optional[float] = None
+
+    unload_elapsed_frames: int = 0
+    last_direction: int = 0
+
+    actual_history: Deque[float] = field(
+        init=False,
+        repr=False,
+    )
+
+    def __post_init__(self) -> None:
+        self.motion_window = max(3, int(self.motion_window))
+        self.unload_frames = max(1, int(self.unload_frames))
+        self.actual_history = deque(maxlen=self.motion_window)
+
+    def mapped_trigger(self, trigger: float) -> float:
+        """返回非线性映射后的 Trigger，范围仍为 [0, 1]。"""
+
         trigger = clamp(float(trigger), 0.0, 1.0)
-        mapped_trigger = trigger ** self.curve_gamma
+        return trigger ** self.curve_gamma
 
-        desired = self.open_pos + mapped_trigger * (
-            self.close_pos - self.open_pos
+    def desired_target(self, trigger: float) -> float:
+        """将 Trigger 连续映射到完整夹爪工作范围。"""
+
+        mapped = self.mapped_trigger(trigger)
+        desired = (
+            self.open_pos
+            + mapped * (self.close_pos - self.open_pos)
         )
-        desired = clamp(desired, self.hard_min, self.hard_max)
+        return clamp(
+            desired,
+            self.hard_min,
+            self.hard_max,
+        )
 
-        delta = desired - self.target
+    def _step_toward(self, desired: float) -> float:
+        """使用独立开合步长平滑追踪目标。"""
+
+        delta = float(desired) - self.target
         max_step = self.close_step if delta < 0.0 else self.open_step
         delta = clamp(delta, -max_step, max_step)
-
-        self.target = clamp(
+        return clamp(
             self.target + delta,
             self.hard_min,
             self.hard_max,
         )
 
-    def capture_hold_target(self, observation: Dict[str, Any]) -> None:
+    def _release_requested(self, desired: float) -> bool:
+        """判断 Trigger 是否已经明显请求离开接触区域。"""
+
+        if self.contact_position is None:
+            return True
+
+        if self.blocked_direction < 0:
+            # 闭合受阻后，数值增大表示用户在请求张开。
+            return (
+                desired
+                > self.contact_position + self.release_deadband
+            )
+
+        if self.blocked_direction > 0:
+            # 张开受阻后，数值减小表示用户在请求闭合。
+            return (
+                desired
+                < self.contact_position - self.release_deadband
+            )
+
+        return True
+
+    def _compliant_preload(self, mapped: float) -> float:
+        """
+        根据接触后的 Trigger 增量计算小范围预压力。
+
+        不是用 Trigger 重新控制完整位置范围，而是只控制
+        hold_preload_min ~ hold_preload_max，避免重新建立大位置误差。
+        """
+
+        contact_mapped = self.contact_mapped_trigger
+        if contact_mapped is None:
+            return self.hold_preload_min
+
+        if self.blocked_direction < 0:
+            # 闭合受阻：接触后继续加深 Trigger 才增加预压力。
+            denominator = max(1e-6, 1.0 - contact_mapped)
+            ratio = (mapped - contact_mapped) / denominator
+        else:
+            # 张开受阻：接触后继续减小 Trigger 才增加反向预压力。
+            denominator = max(1e-6, contact_mapped)
+            ratio = (contact_mapped - mapped) / denominator
+
+        ratio = clamp(ratio, 0.0, 1.0)
+        return (
+            self.hold_preload_min
+            + ratio
+            * (self.hold_preload_max - self.hold_preload_min)
+        )
+
+    def reset_compliance(self) -> None:
+        """清除受阻状态，恢复普通模拟量位置跟随。"""
+
+        self.mode = "TRACKING"
+        self.blocked_direction = 0
+        self.contact_position = None
+        self.contact_mapped_trigger = None
+        self.unload_target = None
+        self.compliant_anchor = None
+        self.unload_elapsed_frames = 0
+        self.last_direction = 0
+        self.actual_history.clear()
+
+    def update(
+        self,
+        trigger: float,
+        actual_position: float,
+    ) -> Optional[str]:
+        """
+        根据 Trigger 和夹爪实际位置更新目标。
+
+        返回事件：
+        - BLOCKED_CLOSE / BLOCKED_OPEN：检测到受阻，开始卸力；
+        - COMPLIANT_STARTED：卸力完成，进入柔顺控制；
+        - COMPLIANT_RELEASED：Trigger 已离开接触区域；
+        - None：状态未切换。
+        """
+
+        actual = clamp(
+            float(actual_position),
+            self.hard_min,
+            self.hard_max,
+        )
+        mapped = self.mapped_trigger(trigger)
+        desired = self.desired_target(trigger)
+        released_event: Optional[str] = None
+
+        # ====================================================
+        # 1. 受阻后的主动卸力
+        # ====================================================
+        if self.mode == "UNLOADING":
+            if self._release_requested(desired):
+                self.reset_compliance()
+                released_event = "COMPLIANT_RELEASED"
+            else:
+                if self.unload_target is None:
+                    raise RuntimeError("UNLOADING 状态缺少 unload_target")
+
+                self.target = self.unload_target
+                self.unload_elapsed_frames += 1
+
+                reached = (
+                    abs(actual - self.unload_target)
+                    <= self.unload_tolerance
+                )
+                timed_out = (
+                    self.unload_elapsed_frames
+                    >= self.unload_frames
+                )
+
+                if reached or timed_out:
+                    # 以卸力后的真实位置作为柔顺基准，先消除位置误差。
+                    self.compliant_anchor = actual
+                    self.target = actual
+                    self.mode = "COMPLIANT"
+                    self.actual_history.clear()
+                    return "COMPLIANT_STARTED"
+
+                return None
+
+        # ====================================================
+        # 2. Trigger 控制的小范围柔顺夹持
+        # ====================================================
+        if self.mode == "COMPLIANT":
+            if self._release_requested(desired):
+                self.reset_compliance()
+                released_event = "COMPLIANT_RELEASED"
+            else:
+                if self.compliant_anchor is None:
+                    raise RuntimeError("COMPLIANT 状态缺少 compliant_anchor")
+
+                preload = self._compliant_preload(mapped)
+
+                if self.blocked_direction < 0:
+                    # 闭合方向受阻：在基准位置上施加很小的闭合预压力。
+                    compliant_target = self.compliant_anchor - preload
+                else:
+                    # 张开方向受阻：施加很小的张开预压力。
+                    compliant_target = self.compliant_anchor + preload
+
+                self.target = clamp(
+                    compliant_target,
+                    self.hard_min,
+                    self.hard_max,
+                )
+                return None
+
+        # ====================================================
+        # 3. 普通 Trigger 非线性模拟量位置跟随
+        # ====================================================
+        candidate = self._step_toward(desired)
+
+        if candidate < actual - 0.05:
+            direction = -1  # 数值减小，闭合
+        elif candidate > actual + 0.05:
+            direction = 1   # 数值增大，张开
+        else:
+            direction = 0
+
+        if direction == 0:
+            self.last_direction = 0
+            self.actual_history.clear()
+        elif direction != self.last_direction:
+            self.last_direction = direction
+            self.actual_history.clear()
+            self.actual_history.append(actual)
+        else:
+            self.actual_history.append(actual)
+
+        enough_history = (
+            len(self.actual_history)
+            == self.actual_history.maxlen
+        )
+
+        actual_motion = 0.0
+        if enough_history:
+            actual_motion = (
+                max(self.actual_history)
+                - min(self.actual_history)
+            )
+
+        # desired_error 防止在正常到达目标后误报受阻；
+        # candidate_error 防止步长太小、目标尚未真正领先时误报。
+        desired_error = abs(actual - desired)
+        candidate_error = abs(actual - candidate)
+
+        blocked = (
+            direction != 0
+            and enough_history
+            and actual_motion <= self.motion_epsilon
+            and desired_error >= self.block_error_threshold
+            and candidate_error >= min(
+                0.20,
+                self.block_error_threshold,
+            )
+        )
+
+        if blocked:
+            self.blocked_direction = direction
+            self.contact_position = actual
+            self.contact_mapped_trigger = mapped
+
+            if direction < 0:
+                # 闭合受阻：数值增大，向张开方向回退。
+                self.unload_target = clamp(
+                    actual + self.unload_backoff,
+                    self.hard_min,
+                    self.hard_max,
+                )
+                event = "BLOCKED_CLOSE"
+            else:
+                # 张开受阻：数值减小，向闭合方向回退。
+                self.unload_target = clamp(
+                    actual - self.unload_backoff,
+                    self.hard_min,
+                    self.hard_max,
+                )
+                event = "BLOCKED_OPEN"
+
+            self.target = self.unload_target
+            self.mode = "UNLOADING"
+            self.unload_elapsed_frames = 0
+            self.actual_history.clear()
+            return event
+
+        self.target = candidate
+        return released_event
+
+    def capture_hold_target(
+        self,
+        observation: Dict[str, Any],
+    ) -> None:
+        """冻结瞬间将夹爪目标同步到真实位置并退出柔顺状态。"""
+
         if self.key not in observation:
-            raise RuntimeError(f"夹爪冻结失败，observation 缺少：{self.key}")
+            raise RuntimeError(
+                "夹爪冻结失败，observation 缺少："
+                f"{self.key}"
+            )
+
         self.target = clamp(
             float(observation[self.key]),
             self.hard_min,
             self.hard_max,
         )
+        self.reset_compliance()
 
-    def mapped_trigger(self, trigger: float) -> float:
-        return clamp(float(trigger), 0.0, 1.0) ** self.curve_gamma
+    def debug(self) -> str:
+        return (
+            f"key={self.key}, "
+            f"target={self.target:.3f}, "
+            f"mode={self.mode}, "
+            f"blocked_direction={self.blocked_direction}, "
+            f"working=[{self.close_pos:.3f},{self.open_pos:.3f}], "
+            f"hard=[{self.hard_min:.3f},{self.hard_max:.3f}]"
+        )
 
 
 # ============================================================
@@ -610,6 +961,60 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gripper-close-step", type=float, default=3.0)
     parser.add_argument("--gripper-open-step", type=float, default=3.5)
     parser.add_argument("--gripper-curve-gamma", type=float, default=0.4)
+    parser.add_argument(
+        "--gripper-motion-window",
+        type=int,
+        default=6,
+        help="受阻检测使用的实际位置观察窗口",
+    )
+    parser.add_argument(
+        "--gripper-motion-epsilon",
+        type=float,
+        default=0.15,
+        help="窗口内位置变化不超过该值时视为几乎停止",
+    )
+    parser.add_argument(
+        "--gripper-block-error",
+        type=float,
+        default=1.0,
+        help="Trigger 最终目标与实际位置误差达到该值才判定受阻",
+    )
+    parser.add_argument(
+        "--gripper-unload-backoff",
+        type=float,
+        default=1.0,
+        help="检测到受阻后向反方向回退的距离",
+    )
+    parser.add_argument(
+        "--gripper-unload-frames",
+        type=int,
+        default=4,
+        help="主动卸力阶段最多保持的控制周期数",
+    )
+    parser.add_argument(
+        "--gripper-unload-tolerance",
+        type=float,
+        default=0.20,
+        help="实际位置接近卸力目标的允许误差",
+    )
+    parser.add_argument(
+        "--gripper-hold-preload-min",
+        type=float,
+        default=0.0,
+        help="柔顺夹持的最小预压力位置量",
+    )
+    parser.add_argument(
+        "--gripper-hold-preload-max",
+        type=float,
+        default=0.15,
+        help="Trigger 完全加深时允许的最大预压力位置量",
+    )
+    parser.add_argument(
+        "--gripper-release-deadband",
+        type=float,
+        default=1.0,
+        help="Trigger 目标离开接触位置多少后恢复完整位置控制",
+    )
 
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--print-keys", action="store_true")
@@ -637,7 +1042,6 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=1.0,
     )
-
     return parser.parse_args()
 
 
@@ -655,23 +1059,94 @@ def validate_args(args: argparse.Namespace) -> None:
         "safe_wrist_yaw",
         "safe_wrist_roll",
     )
+
     for name in positive_names:
         if float(getattr(args, name)) <= 0.0:
-            raise ValueError(f"--{name.replace('_', '-')} 必须大于 0")
+            raise ValueError(
+                f"--{name.replace('_', '-')} 必须大于 0"
+            )
 
     if not 0.0 <= args.enable_threshold <= 1.0:
-        raise ValueError("--enable-threshold 必须位于 [0, 1]")
+        raise ValueError(
+            "--enable-threshold 必须位于 [0, 1]"
+        )
 
     if args.warning_scale < 0.0:
-        raise ValueError("--warning-scale 不能小于 0")
+        raise ValueError(
+            "--warning-scale 不能小于 0"
+        )
 
-    if args.enable_gripper:
-        if args.gripper_hard_min >= args.gripper_hard_max:
-            raise ValueError("夹爪 hard_min 必须小于 hard_max")
-        if args.gripper_curve_gamma <= 0.0:
-            raise ValueError("--gripper-curve-gamma 必须大于 0")
-        if args.gripper_close_step <= 0.0 or args.gripper_open_step <= 0.0:
-            raise ValueError("夹爪开合步长必须大于 0")
+    if not args.enable_gripper:
+        return
+
+    if args.gripper_hard_min >= args.gripper_hard_max:
+        raise ValueError(
+            "夹爪 hard_min 必须小于 hard_max"
+        )
+
+    if not (
+        args.gripper_hard_min
+        <= args.gripper_close_pos
+        < args.gripper_open_pos
+        <= args.gripper_hard_max
+    ):
+        raise ValueError(
+            "夹爪范围必须满足："
+            "hard_min <= close_pos < open_pos <= hard_max"
+        )
+
+    if args.gripper_curve_gamma <= 0.0:
+        raise ValueError(
+            "--gripper-curve-gamma 必须大于 0"
+        )
+
+    if (
+        args.gripper_close_step <= 0.0
+        or args.gripper_open_step <= 0.0
+    ):
+        raise ValueError(
+            "夹爪开合步长必须大于 0"
+        )
+
+    if args.gripper_motion_window < 3:
+        raise ValueError(
+            "--gripper-motion-window 必须至少为 3"
+        )
+    if args.gripper_motion_epsilon < 0.0:
+        raise ValueError(
+            "--gripper-motion-epsilon 不能小于 0"
+        )
+    if args.gripper_block_error <= 0.0:
+        raise ValueError(
+            "--gripper-block-error 必须大于 0"
+        )
+    if args.gripper_unload_backoff < 0.0:
+        raise ValueError(
+            "--gripper-unload-backoff 不能小于 0"
+        )
+    if args.gripper_unload_frames <= 0:
+        raise ValueError(
+            "--gripper-unload-frames 必须大于 0"
+        )
+    if args.gripper_unload_tolerance < 0.0:
+        raise ValueError(
+            "--gripper-unload-tolerance 不能小于 0"
+        )
+    if args.gripper_hold_preload_min < 0.0:
+        raise ValueError(
+            "--gripper-hold-preload-min 不能小于 0"
+        )
+    if (
+        args.gripper_hold_preload_max
+        < args.gripper_hold_preload_min
+    ):
+        raise ValueError(
+            "夹爪最大预压力不能小于最小预压力"
+        )
+    if args.gripper_release_deadband < 0.0:
+        raise ValueError(
+            "--gripper-release-deadband 不能小于 0"
+        )
 
 
 def run_initial_pose_reset(
@@ -983,6 +1458,15 @@ def build_controllers(
             close_step=args.gripper_close_step,
             open_step=args.gripper_open_step,
             curve_gamma=args.gripper_curve_gamma,
+            motion_window=args.gripper_motion_window,
+            motion_epsilon=args.gripper_motion_epsilon,
+            block_error_threshold=args.gripper_block_error,
+            unload_backoff=args.gripper_unload_backoff,
+            unload_frames=args.gripper_unload_frames,
+            unload_tolerance=args.gripper_unload_tolerance,
+            hold_preload_min=args.gripper_hold_preload_min,
+            hold_preload_max=args.gripper_hold_preload_max,
+            release_deadband=args.gripper_release_deadband,
         )
 
     return arm_controller, gripper_controller
@@ -1006,7 +1490,12 @@ def print_controller_init(
             "[INIT][GRIPPER] "
             f"key={gripper.key}, target={gripper.target:.3f}, "
             f"open={gripper.open_pos:.3f}, close={gripper.close_pos:.3f}, "
-            f"hard=[{gripper.hard_min:.3f}, {gripper.hard_max:.3f}]"
+            f"hard=[{gripper.hard_min:.3f}, {gripper.hard_max:.3f}], "
+            f"gamma={gripper.curve_gamma:.3f}, "
+            f"block_window={gripper.motion_window}, "
+            f"unload={gripper.unload_backoff:.3f}, "
+            f"preload=[{gripper.hold_preload_min:.3f},"
+            f"{gripper.hold_preload_max:.3f}]"
         )
 
 
@@ -1056,38 +1545,109 @@ def check_startup_targets(
 
 
 def build_controller_action(
-    robot: LeKiwiClient,
-    observation: Dict[str, Any],
     controller: FullArmController,
     gripper: Optional[SafeGripperController],
 ) -> Dict[str, float]:
-    action = build_safe_action_from_observation(robot, observation)
-    action.update(controller.targets())
+    """
+    构造最小动作包。
+
+    只发送：
+    1. 当前控制侧真正启用的关节；
+    2. 当前启用的夹爪；
+    3. 为零的底盘速度。
+
+    不再把另一只机械臂和升降轴 observation
+    原样复制回 Host。
+    """
+
+    action: Dict[str, float] = {
+        "x.vel": 0.0,
+        "y.vel": 0.0,
+        "theta.vel": 0.0,
+    }
+
+    action.update(
+        controller.active_targets()
+    )
 
     if gripper is not None:
-        action[gripper.key] = float(gripper.target)
+        action[gripper.key] = float(
+            gripper.target
+        )
 
     return action
 
 
 def send_controller_targets(
     robot: LeKiwiClient,
-    observation: Dict[str, Any],
     controller: FullArmController,
     gripper: Optional[SafeGripperController],
-) -> None:
+    state: RuntimeState,
+    *,
+    force: bool = False,
+    change_epsilon: float = 1e-3,
+) -> bool:
     """
-    发送控制器中已保存的固定目标。
+    只在目标真正变化时发送动作。
 
-    此函数不会从 observation 重新捕获受控关节，避免冻结期间漂移。
+    force=True 用于：
+    - Grip 释放瞬间；
+    - UDP 超时瞬间；
+    - 软件急停瞬间。
+
+    返回：
+    - True：实际发送了动作；
+    - False：目标未变化，没有发送。
     """
+
     action = build_controller_action(
-        robot,
-        observation,
         controller,
         gripper,
     )
-    send_action_or_fail(robot, action)
+
+    positions = {
+        key: float(value)
+        for key, value in action.items()
+        if key.endswith(".pos")
+    }
+
+    # 没有任何受控位置键时，不必发送底盘零速度。
+    if not positions:
+        return False
+
+    changed = False
+
+    if (
+        positions.keys()
+        != state.last_sent_positions.keys()
+    ):
+        changed = True
+    else:
+        for key, value in positions.items():
+            previous = state.last_sent_positions[
+                key
+            ]
+
+            if (
+                abs(value - previous)
+                > change_epsilon
+            ):
+                changed = True
+                break
+
+    if not force and not changed:
+        return False
+
+    send_action_or_fail(
+        robot,
+        action,
+    )
+
+    state.last_sent_positions = dict(
+        positions
+    )
+
+    return True
 
 
 # ============================================================
@@ -1153,6 +1713,12 @@ class RuntimeState:
     last_limit_log_time: float = 0.0
     last_status_log_time: float = 0.0
 
+     # 保存上一次实际发送的位置目标，
+    # 防止静止时重复写入完全相同的 Goal_Position。
+    last_sent_positions: Dict[str, float] = field(
+        default_factory=dict
+    )
+
 
 def should_log(now: float, previous: float, interval: float) -> bool:
     return interval <= 0.0 or now - previous >= interval
@@ -1166,10 +1732,6 @@ def main() -> None:
     args = parse_args()
     validate_args(args)
 
-    if args.hand == "left" and args.enable_gripper:
-        raise RuntimeError(
-            "左夹爪尚未完成键位与安全范围标定，当前禁止 --enable-gripper"
-        )
 
     side = make_arm_side_config(args)
     apply_side_config_to_args(args, side)
@@ -1177,6 +1739,7 @@ def main() -> None:
     print_side_config(side)
 
     run_initial_pose_reset(args)
+
 
     period = 1.0 / args.fps
     # 不把 socket timeout 直接设成 UDP 安全阈值，否则急停文件最多延迟 0.5 秒才被检查。
@@ -1248,12 +1811,7 @@ def main() -> None:
                 controller,
                 tolerance=0.5,
             )
-            send_controller_targets(
-                robot,
-                initial_observation,
-                controller,
-                gripper,
-            )
+          
             print(
                 "[SAFETY][STARTUP_HOLD] 已捕获当前实际位置；"
                 "请先松开 Grip，再次按下后才能控制"
@@ -1313,12 +1871,7 @@ def main() -> None:
                 if not args.dry_run:
                     assert robot is not None
                     assert observation is not None
-                    send_controller_targets(
-                        robot,
-                        observation,
-                        controller,
-                        gripper,
-                    )
+                  
 
                 state.previous_enabled = False
                 continue
@@ -1326,16 +1879,11 @@ def main() -> None:
             # ------------------------------------------------------------
             # 3. 尚未收到 Quest 数据：保持启动快照。
             # ------------------------------------------------------------
-            if latest_payload is None or last_packet_time is None:
-                if not args.dry_run:
-                    assert robot is not None
-                    assert observation is not None
-                    send_controller_targets(
-                        robot,
-                        observation,
-                        controller,
-                        gripper,
-                    )
+            if (
+                latest_payload is None
+                or last_packet_time is None
+            ):
+                # 还没有控制输入时，不向电机重复写入目标。
                 continue
 
             # ------------------------------------------------------------
@@ -1352,27 +1900,30 @@ def main() -> None:
                             controller,
                             gripper,
                         )
+
                     state.timeout_latched = True
                     state.timeout_wait_reported = False
+
+                    if not args.dry_run:
+                        assert robot is not None
+
+                        send_controller_targets(
+                            robot,
+                            controller,
+                            gripper,
+                            state,
+                            force=True,
+                        )
 
                 if not state.timeout_reported:
                     print(
                         "[SAFETY][UDP_TIMEOUT] "
-                        f"{packet_age:.3f}s 未收到 Quest 数据，冻结机械臂"
+                        f"{packet_age:.3f}s 未收到 Quest 数据，"
+                        "已发送一次当前位置保持目标"
                     )
                     state.timeout_reported = True
 
                 controller.reset_hand_reference()
-                if not args.dry_run:
-                    assert robot is not None
-                    assert observation is not None
-                    send_controller_targets(
-                        robot,
-                        observation,
-                        controller,
-                        gripper,
-                    )
-
                 state.previous_enabled = False
                 continue
 
@@ -1403,12 +1954,7 @@ def main() -> None:
                 if not args.dry_run:
                     assert robot is not None
                     assert observation is not None
-                    send_controller_targets(
-                        robot,
-                        observation,
-                        controller,
-                        gripper,
-                    )
+                    
 
                 state.previous_enabled = False
                 continue
@@ -1444,12 +1990,7 @@ def main() -> None:
                 if not args.dry_run:
                     assert robot is not None
                     assert observation is not None
-                    send_controller_targets(
-                        robot,
-                        observation,
-                        controller,
-                        gripper,
-                    )
+                    
 
                 state.previous_enabled = False
                 continue
@@ -1466,7 +2007,10 @@ def main() -> None:
                     enabled,
                 )
                 if enabled and gripper is not None:
-                    gripper.update(sample.trigger)
+                    gripper.update(
+                        sample.trigger,
+                        gripper.target,
+                    )
 
                 if should_log(
                     now,
@@ -1505,9 +2049,18 @@ def main() -> None:
                     controller,
                     gripper,
                 )
+
+                send_controller_targets(
+                    robot,
+                    controller,
+                    gripper,
+                    state,
+                    force=True,
+                )
+
                 print(
                     "[SAFETY][GRIP_RELEASED] "
-                    "已在释放瞬间捕获实际位置并固定目标"
+                    "已捕获实际位置并发送一次保持目标"
                 )
 
             if enabled:
@@ -1516,18 +2069,31 @@ def main() -> None:
                     sample.euler,
                     True,
                 )
+
                 if gripper is not None:
-                    gripper.update(sample.trigger)
+                    actual_gripper_position = float(
+                        observation[gripper.key]
+                    )
+
+                    gripper_event = gripper.update(
+                        sample.trigger,
+                        actual_gripper_position,
+                    )
+
+                    # 原有事件日志保留。
+
+                send_controller_targets(
+                    robot,
+                    controller,
+                    gripper,
+                    state,
+                    force=False,
+                )
+
             else:
-                # 仅清除手柄参考，不重复捕获 observation。
                 controller.reset_hand_reference()
 
-            send_controller_targets(
-                robot,
-                observation,
-                controller,
-                gripper,
-            )
+            
 
             if should_log(
                 now,
@@ -1544,11 +2110,27 @@ def main() -> None:
             ):
                 gripper_text = ""
                 if gripper is not None:
+                    actual_gripper = float(
+                        observation.get(
+                            gripper.key,
+                            gripper.target,
+                        )
+                    )
+                    target_error = (
+                        gripper.target
+                        - actual_gripper
+                    )
+
                     gripper_text = (
                         f", trigger={sample.trigger:.3f}"
                         f", mapped_trigger="
                         f"{gripper.mapped_trigger(sample.trigger):.3f}"
+                        f", gripper_desired="
+                        f"{gripper.desired_target(sample.trigger):.3f}"
+                        f", gripper_actual={actual_gripper:.3f}"
                         f", gripper_target={gripper.target:.3f}"
+                        f", gripper_error={target_error:+.3f}"
+                        f", gripper_mode={gripper.mode}"
                     )
 
                 print(
@@ -1573,6 +2155,7 @@ def main() -> None:
 
         if robot is not None:
             try:
+
                 if robot.is_connected:
                     robot.disconnect()
                     print("[ROBOT] Disconnected.")
