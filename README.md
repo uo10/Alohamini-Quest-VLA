@@ -440,3 +440,16 @@ python examples/alohamini/evaluate_bi.py \
   --remote_ip <Pi_IP> \
   --robot_id my_alohamini
 ```
+## 左臂当前硬件状态
+
+- 左臂 ID5 与 ID7 当前采用软件映射修正：
+  - ID5（`arm_left_wrist_yaw.pos`）控制实际夹爪。
+  - ID7（`arm_left_gripper.pos`）控制实际 wrist_yaw。
+- ID6（`arm_left_wrist_roll.pos`）电机存在负载运动掉线问题，目前锁定目标，不启用 wrist_roll。
+
+## 左臂当前硬件状态
+
+- 左臂 ID5 与 ID7 当前采用软件映射修正：
+  - ID5（`arm_left_wrist_yaw.pos`）控制实际夹爪。
+  - ID7（`arm_left_gripper.pos`）控制实际 wrist_yaw。
+- ID6（`arm_left_wrist_roll.pos`）电机存在负载运动掉线问题，目前锁定目标，不启用 wrist_roll。
