@@ -22,29 +22,29 @@ from ..config import RobotConfig
 
 def lekiwi_cameras_config() -> dict[str, CameraConfig]:
     return {
-        # "forward": OpenCVCameraConfig(
-        #     index_or_path="/dev/am_camera_forward", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-        # ),
-        # "backward": OpenCVCameraConfig(
-        #     index_or_path="/dev/am_camera_backward", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-        # ),
-        # "chest": OpenCVCameraConfig(
-        #     index_or_path="/dev/am_camera_chest", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-        # ),
-        # "wrist_left": OpenCVCameraConfig(
-        #     index_or_path="/dev/am_camera_wrist_left", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-        # ),
-        # "wrist_right": OpenCVCameraConfig(
-        #     index_or_path="/dev/am_camera_wrist_right", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-        # ),
+         "forward": OpenCVCameraConfig(
+             index_or_path="/dev/video2", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
+         ),
+         "backward": OpenCVCameraConfig(
+             index_or_path="/dev/video0", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
+         ),
+         #"chest": OpenCVCameraConfig(
+         #    index_or_path="/dev/am_camera_chest", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
+         #),
+         #"wrist_left": OpenCVCameraConfig(
+         #    index_or_path="/dev/am_camera_wrist_left", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
+         #),
+         #"wrist_right": OpenCVCameraConfig(
+         #    index_or_path="/dev/am_camera_wrist_right", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
+         #),
     }
 
 
 @RobotConfig.register_subclass("lekiwi")
 @dataclass
 class LeKiwiConfig(RobotConfig):
-    left_port: str = "/dev/ttyACM0"  # port to connect to the bus
-    right_port: str = "/dev/ttyACM1"  # port to connect to the bus
+    left_port: str = "/dev/ttyACM1"  # port to connect to the bus
+    right_port: str = "/dev/ttyACM0"  # port to connect to the bus
     disable_torque_on_disconnect: bool = True
     # robot_model drives all hardware specs: arm DOF, motor models, lift motor, lead screw pitch.
     # alohamini1   – so-arm-5dof,  all sts3215,                  lift sts3215, lead=84 mm/rev
@@ -82,7 +82,7 @@ class LeKiwiHostConfig:
     watchdog_timeout_ms: int = 1500
 
     # If robot jitters decrease the frequency and monitor cpu load with `top` in cmd
-    max_loop_freq_hz: int = 30
+    max_loop_freq_hz: int = 15
 
 
 

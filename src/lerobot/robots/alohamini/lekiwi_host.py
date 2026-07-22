@@ -117,7 +117,7 @@ def main():
                     f"Command not received for more than {host.watchdog_timeout_ms} milliseconds. Stopping the base."
                 )
                 watchdog_active = True
-                robot.stop_base()
+                robot.stop_motion()
 
             
             last_observation = robot.get_observation()

@@ -29,13 +29,13 @@ class LiftAxisConfig:
     descent_floor_mm: float = 5.0   # Hard lower guard: refuse downward motion below this height
 
     # Homing (drive downward to hard stop → rebound slightly)
-    home_down_speed: int = 1300      # Downward target velocity in velocity mode
+    home_down_speed: int = 250      # Downward target velocity in velocity mode
     home_stall_current_ma: int = 150  # Stall current threshold; used when no current feedback
     home_backoff_deg: float = 5.0
 
     # Velocity closed-loop gains
-    kp_vel: float = 300              # (target speed units / mm)
-    v_max: int = 1300                # Velocity limit (depends on motor)
+    kp_vel: float = 15              # (target speed units / mm)
+    v_max: int = 180                # Velocity limit (depends on motor)
     on_target_mm: int = 1.0          # Position tolerance (mm)
     
     dir_sign: int = -1               # +1 no inversion; -1 invert direction
@@ -131,11 +131,16 @@ class LiftAxis:
             else:
                 stuck = 0
             if stuck >= 2: break
-        #self._bus.write("Goal_Velocity", name, 0)
-        self._bus.write("Torque_Enable", name, 0)
-        print("Disable torque output (motor will be released)")
-        time.sleep(1)
-
+        self._bus.write(
+            "Goal_Velocity",
+            name,
+            0,
+        )
+        print(
+            "Lift homing stopped; "
+            "torque remains enabled"
+        )
+        time.sleep(0.2)
         self._update_extended_ticks()
         self._z0_deg = self._extended_deg()       
         print("Extended ticks after homing:", self._extended_ticks)
@@ -210,6 +215,23 @@ class LiftAxis:
             except Exception:
                 pass
             self._bus.write("Goal_Velocity", self.cfg.name, v * self.cfg.dir_sign)
+
+
+    def stop(self) -> None:
+        """立即向升降电机发送零速度，并保持电机扭矩。"""
+        if not self.enabled:
+            return
+
+        self._bus.write(
+            "Goal_Velocity",
+            self.cfg.name,
+            0,
+        )
+
+        print(
+            "[LiftAxis] Goal_Velocity=0; "
+            "lift motion stopped"
+        )
         
         # ticks = int(self._bus.read("Present_Position", self.cfg.name, normalize=False))
         # print(f"[lift_axis] Z-axis ticks: {ticks}")

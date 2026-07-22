@@ -218,8 +218,21 @@ class LeKiwi(Robot):
             bus_right=self.right_bus,
         )
         # Overcurrent debounce: require N consecutive over-limit reads
+        # 电流保护状态。
         self._overcurrent_count: dict[str, int] = {}
-        self._overcurrent_trip_n = 20
+
+        # 电流每 0.2 秒读取一次，即约 5 Hz。
+        # 不再随着 Host 的每个 observation 周期读取。
+        self._current_poll_interval_s = 0.2
+        self._last_current_poll_t = 0.0
+
+        # 5 Hz 下连续 3 次过流约为 0.6 秒。
+        self._overcurrent_trip_n = 3
+
+        # 允许偶发的损坏状态包，不因为单次通信抖动立刻退出。
+        self._current_comm_fail_count = 0
+        self._current_comm_fail_limit = 3
+
         self._last_currents_log_t = 0.0
 
 
@@ -417,12 +430,40 @@ class LeKiwi(Robot):
         self.left_bus.disable_torque()
         self.left_bus.configure_motors()
         for name in self.left_arm_motors:
-            self.left_bus.write("Operating_Mode", name, OperatingMode.POSITION.value)
-            # Set P_Coefficient to lower value to avoid shakiness (Default is 32)
-            self.left_bus.write("P_Coefficient", name, 16)
-            # Set I_Coefficient and D_Coefficient to default value 0 and 32
-            self.left_bus.write("I_Coefficient", name, 0)
-            self.left_bus.write("D_Coefficient", name, 32)
+            self.left_bus.write(
+                "Operating_Mode",
+                name,
+                OperatingMode.POSITION.value,
+            )
+
+            # 按当前硬件交换映射，
+            # arm_left_wrist_roll 实际驱动左夹爪。
+            p_coefficient = (
+                4
+                if name == "arm_left_wrist_roll"
+                else 16
+            )
+
+            self.left_bus.write(
+                "P_Coefficient",
+                name,
+                p_coefficient,
+            )
+            self.left_bus.write(
+                "I_Coefficient",
+                name,
+                0,
+            )
+            self.left_bus.write(
+                "D_Coefficient",
+                name,
+                32,
+            )
+
+            print(
+                f"[MOTOR_CONFIG] {name}: "
+                f"P={p_coefficient}, I=0, D=32"
+            )
 
         for name in self.base_motors:
             self.left_bus.write("Operating_Mode", name, OperatingMode.VELOCITY.value)
@@ -628,8 +669,63 @@ class LeKiwi(Robot):
         dt_ms = (time.perf_counter() - start) * 1e3
         logger.debug(f"{self} read state: {dt_ms:.1f}ms")
 
-        # currents protection
-        self.read_and_check_currents(limit_ma=2000, print_currents=True)
+        # ============================================================
+        # 电流保护：独立限频，避免每个 observation 周期
+        # 都对左右总线执行一次全电机 Present_Current 读取。
+        # ============================================================
+        current_poll_now = time.monotonic()
+
+        if (
+            current_poll_now
+            - self._last_current_poll_t
+            >= self._current_poll_interval_s
+        ):
+            self._last_current_poll_t = current_poll_now
+
+            try:
+                self.read_and_check_currents(
+                    limit_ma=2000,
+                    print_currents=True,
+                )
+
+                # 本轮成功后清除通信失败计数。
+                if self._current_comm_fail_count > 0:
+                    print(
+                        "[BUS][RECOVERED] "
+                        "电流状态读取已恢复"
+                    )
+
+                self._current_comm_fail_count = 0
+
+            except ConnectionError as exc:
+                self._current_comm_fail_count += 1
+
+                print(
+                    "[BUS][CURRENT_READ_WARN] "
+                    f"电流状态包异常 "
+                    f"({self._current_comm_fail_count}/"
+                    f"{self._current_comm_fail_limit}): "
+                    f"{exc}"
+                )
+
+                # 一次错误可能只是瞬时损坏包；
+                # 连续多次失败才认为总线已经不可靠。
+                if (
+                    self._current_comm_fail_count
+                    >= self._current_comm_fail_limit
+                ):
+                    print(
+                        "[BUS][CURRENT_READ_FATAL] "
+                        "连续多次无法可靠读取电流，"
+                        "停止底盘并退出 Host"
+                    )
+
+                    try:
+                        self.stop_base()
+                    except Exception:
+                        pass
+
+                    raise
 
         # Capture images from cameras
         for cam_key, cam in self.cameras.items():
@@ -673,6 +769,19 @@ class LeKiwi(Robot):
         #     arm_safe_goal_pos = ensure_safe_goal_position(goal_present_pos, self.config.max_relative_target)
         #     arm_goal_pos = arm_safe_goal_pos
 
+        if getattr(
+            self,
+            "_lift_fault_latched",
+            False,
+        ):
+            # 升降过流锁存后，忽略新的升降命令。
+            action = dict(action)
+            action.pop(
+                "lift_axis.height_mm",
+                None,
+            )
+            action["lift_axis.vel"] = 0
+
         self.lift.apply_action(action)
 
         if left_pos and self.config.max_relative_target is not None:
@@ -709,61 +818,203 @@ class LeKiwi(Robot):
         self.left_bus.sync_write("Goal_Velocity", dict.fromkeys(self.base_motors, 0), num_retry=0)
         logger.info("Base motors stopped")
 
-    def read_and_check_currents(self, limit_ma, print_currents):
-        """Read left/right bus currents (mA), print them, and enforce overcurrent protection"""
-        scale = 6.5  # sts3215 current unit conversion factor
-        left_curr_raw = {}
-        left_curr_raw = self.left_bus.sync_read("Present_Current", list(self.left_bus.motors.keys()))
+    def stop_motion(self):
+        """立即停止底盘和升降轴。"""
+        self.stop_base()
+
+        try:
+            self.lift.stop()
+            logger.info("Lift axis stopped")
+        except Exception as exc:
+            logger.warning(
+                "Failed to stop lift axis: %s",
+                exc,
+            )
+
+    def read_and_check_currents(
+        self,
+        limit_ma,
+        print_currents,
+    ):
+        """读取电流并执行过流保护。"""
+
+        scale = 6.5
+
+        left_curr_raw = self.left_bus.sync_read(
+            "Present_Current",
+            list(self.left_bus.motors.keys()),
+        )
+
         right_curr_raw = {}
         if getattr(self, "right_bus", None):
-            right_curr_raw = self.right_bus.sync_read("Present_Current", list(self.right_bus.motors.keys()))
+            right_curr_raw = self.right_bus.sync_read(
+                "Present_Current",
+                list(self.right_bus.motors.keys()),
+            )
+
+        all_currents = {
+            **left_curr_raw,
+            **right_curr_raw,
+        }
+
+        if not hasattr(self, "_overcurrent_count"):
+            self._overcurrent_count = {}
+
+        # 优先沿用当前版本已有设置；没有时使用连续 3 次。
+        trip_n = max(
+            1,
+            int(
+                getattr(
+                    self,
+                    "_overcurrent_trip_n",
+                    3,
+                )
+            ),
+        )
 
         now = time.monotonic()
-        if print_currents and (now - self._last_currents_log_t >= 1.0):
-            left_arr = [int(float(raw) * scale) for raw in left_curr_raw.values()]
-            print(f"[Currents][left_bus] {left_arr}")
+        last_log = float(
+            getattr(
+                self,
+                "_last_currents_log_t",
+                0.0,
+            )
+        )
+
+        if (
+            print_currents
+            and now - last_log >= 1.0
+        ):
+            left_arr = [
+                int(float(raw) * scale)
+                for raw in left_curr_raw.values()
+            ]
+
+            print(
+                f"[Currents][left_bus] "
+                f"{left_arr}"
+            )
+
             if right_curr_raw:
-                right_arr = [int(float(raw) * scale) for raw in right_curr_raw.values()]
-                print(f"[Currents][right_bus] {right_arr}")
+                right_arr = [
+                    int(float(raw) * scale)
+                    for raw in right_curr_raw.values()
+                ]
+
+                print(
+                    f"[Currents][right_bus] "
+                    f"{right_arr}"
+                )
+
             self._last_currents_log_t = now
 
-        tripped = None
-        for name, raw in {**left_curr_raw, **right_curr_raw}.items():
+        non_lift_trip = None
+
+        for name, raw in all_currents.items():
             current_ma = float(raw) * scale
 
+            # 升降故障已经锁存后，不再重复累计和刷屏。
+            if (
+                name == "lift_axis"
+                and getattr(
+                    self,
+                    "_lift_fault_latched",
+                    False,
+                )
+            ):
+                self._overcurrent_count[name] = 0
+                continue
+
             if current_ma > limit_ma:
-                self._overcurrent_count[name] = self._overcurrent_count.get(name, 0) + 1
-                print(f"[Overcurrent] {name}: {current_ma:.1f} mA > {limit_ma:.1f} mA ")
+                self._overcurrent_count[name] = (
+                    self._overcurrent_count.get(
+                        name,
+                        0,
+                    )
+                    + 1
+                )
+
+                print(
+                    f"[Overcurrent] {name}: "
+                    f"{current_ma:.1f} mA > "
+                    f"{limit_ma:.1f} mA "
+                    f"({self._overcurrent_count[name]}"
+                    f"/{trip_n})"
+                )
             else:
-                # reset when it goes back to normal -> "consecutive" semantics
                 self._overcurrent_count[name] = 0
 
-            if self._overcurrent_count[name] >= self._overcurrent_trip_n:
-                tripped = (name, current_ma, self._overcurrent_count[name])
-                break
+            if (
+                self._overcurrent_count[name]
+                < trip_n
+            ):
+                continue
 
-        if tripped is not None:
-            name, current_ma, n = tripped
-            print(
-                f"[Overcurrent] {name}: {current_ma:.1f} mA > {limit_ma:.1f} mA "
-                f"for {n} consecutive reads, disconnecting!"
+            if name == "lift_axis":
+                print(
+                    "[Overcurrent][LIFT] "
+                    f"{current_ma:.1f} mA，"
+                    "停止并锁存升降轴；"
+                    "Host 重启前禁止再次运动"
+                )
+
+                self._lift_fault_latched = True
+                self._overcurrent_count[name] = 0
+
+                try:
+                    self.lift.stop()
+                except Exception as exc:
+                    print(
+                        "[Overcurrent][LIFT] "
+                        f"停止失败：{exc}"
+                    )
+
+                continue
+
+            non_lift_trip = (
+                name,
+                current_ma,
+                self._overcurrent_count[name],
             )
+            break
+
+        if non_lift_trip is not None:
+            name, current_ma, count = non_lift_trip
+
+            print(
+                f"[Overcurrent] {name}: "
+                f"{current_ma:.1f} mA > "
+                f"{limit_ma:.1f} mA "
+                f"for {count} consecutive reads, "
+                "disconnecting!"
+            )
+
             try:
-                self.stop_base()
+                self.stop_motion()
             except Exception:
                 pass
+
             try:
                 self.disconnect()
-            except Exception as e:
-                print(f"[Overcurrent] disconnect error: {e}")
+            except Exception as exc:
+                print(
+                    "[Overcurrent] "
+                    f"disconnect error: {exc}"
+                )
+
             sys.exit(1)
 
-
-        return {k: round(v * scale, 1) for k, v in {**left_curr_raw, **right_curr_raw}.items()}
+        return {
+            name: round(
+                float(raw) * scale,
+                1,
+            )
+            for name, raw in all_currents.items()
+        }
 
     @check_if_not_connected
     def disconnect(self):
-        self.stop_base()
+        self.stop_motion()
         self.left_bus.disconnect(self.config.disable_torque_on_disconnect)
         if self.right_bus:
             self.right_bus.disconnect(self.config.disable_torque_on_disconnect)
