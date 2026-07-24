@@ -236,7 +236,18 @@ class DualRuntime:
 
 def add_side_args(parser: argparse.ArgumentParser, side: str, d: Dict[str, Any]) -> None:
     p = f"--{side}"
-    parser.add_argument(f"--enable-{side}", action="store_true")
+    side_enable_group = parser.add_mutually_exclusive_group()
+    side_enable_group.add_argument(
+        f"--enable-{side}",
+        dest=f"enable_{side}",
+        action="store_true",
+    )
+    side_enable_group.add_argument(
+        f"--disable-{side}",
+        dest=f"enable_{side}",
+        action="store_false",
+    )
+    parser.set_defaults(**{f"enable_{side}": True})
 
     g = parser.add_mutually_exclusive_group()
     g.add_argument(f"{p}-enable-gripper", dest=f"{side}_enable_gripper", action="store_true")
@@ -283,7 +294,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--estop-file", default="/tmp/alohamini_estop")
     parser.add_argument("--remote-ip", default="127.0.0.1")
     parser.add_argument("--robot-model", default="alohamini2")
-    parser.add_argument("--fps", type=float, default=10.0)
+    parser.add_argument("--fps", type=float, default=20.0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--print-keys", action="store_true")
     parser.add_argument("--reset-on-start", action="store_true")
@@ -292,14 +303,37 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reset-duration", type=float, default=12.0)
     parser.add_argument("--reset-fps", type=float, default=10.0)
     parser.add_argument("--startup-release-seconds", type=float, default=0.3)
-    parser.add_argument("--status-log-interval", type=float, default=0.25)
+    parser.add_argument("--status-log-interval", type=float, default=1.0)
     parser.add_argument("--limit-log-interval", type=float, default=1.0)
-    parser.add_argument("--change-epsilon", type=float, default=1e-3)
+    parser.add_argument("--change-epsilon", type=float, default=0.001)
 
     # Quest 摇杆 -> 底盘 / 升降轴。默认符号与当前真机方向测试一致：
     # Quest 上/右为正；机器人前进、右移、顺时针分别需要负 x/y/theta。
-    parser.add_argument("--enable-base", action="store_true")
-    parser.add_argument("--enable-lift", action="store_true")
+    base_enable_group = parser.add_mutually_exclusive_group()
+    base_enable_group.add_argument(
+        "--enable-base",
+        dest="enable_base",
+        action="store_true",
+    )
+    base_enable_group.add_argument(
+        "--disable-base",
+        dest="enable_base",
+        action="store_false",
+    )
+    parser.set_defaults(enable_base=True)
+
+    lift_enable_group = parser.add_mutually_exclusive_group()
+    lift_enable_group.add_argument(
+        "--enable-lift",
+        dest="enable_lift",
+        action="store_true",
+    )
+    lift_enable_group.add_argument(
+        "--disable-lift",
+        dest="enable_lift",
+        action="store_false",
+    )
+    parser.set_defaults(enable_lift=True)
     parser.add_argument("--base-enable-key", default="l_stick_click")
     parser.add_argument("--lift-enable-key", default="r_stick_click")
     parser.add_argument("--mobile-enable-threshold", type=float, default=0.5)
@@ -309,53 +343,120 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lift-axis-key", default="r_stick_y")
     parser.add_argument("--mobile-deadzone", type=float, default=0.18)
     parser.add_argument("--base-max-xy", type=float, default=0.08)
-    parser.add_argument("--base-max-theta", type=float, default=15.0)
-    parser.add_argument("--base-accel-xy", type=float, default=0.20)
+    parser.add_argument("--base-max-theta", type=float, default=25.0)
+    parser.add_argument("--base-accel-xy", type=float, default=0.15)
     parser.add_argument("--base-accel-theta", type=float, default=45.0)
     parser.add_argument("--base-x-sign", type=float, default=-1.0)
     parser.add_argument("--base-y-sign", type=float, default=-1.0)
     parser.add_argument("--base-theta-sign", type=float, default=-1.0)
     parser.add_argument("--lift-sign", type=float, default=1.0)
-    parser.add_argument("--lift-min-mm", type=float, default=0.0)
-    parser.add_argument("--lift-max-mm", type=float, default=100.0)
-    parser.add_argument("--lift-speed-mm-s", type=float, default=15.0)
+    parser.add_argument("--lift-min-mm", type=float, default=-1.0)
+    parser.add_argument("--lift-max-mm", type=float, default=850.0)
+    parser.add_argument("--lift-speed-mm-s", type=float, default=30.0)
 
     left = {
-        "enable_key": "l_grip", "trigger_key": "l_trigger",
-        "pan_key": "arm_left_shoulder_pan.pos", "lift_key": "arm_left_shoulder_lift.pos",
-        "elbow_key": "arm_left_elbow_flex.pos", "wrist_flex_key": "arm_left_wrist_flex.pos",
-        "wrist_yaw_key": "arm_left_gripper.pos", "wrist_roll_key": "arm_left_wrist_roll.pos",
+        "enable_key": "l_grip",
+        "trigger_key": "l_trigger",
+
+        "pan_key": "arm_left_shoulder_pan.pos",
+        "lift_key": "arm_left_shoulder_lift.pos",
+        "elbow_key": "arm_left_elbow_flex.pos",
+
+        "wrist_flex_key": "arm_left_wrist_flex.pos",
+        "wrist_yaw_key": "arm_left_gripper.pos",
+        "wrist_roll_key": "arm_left_wrist_roll.pos",
+
         "gripper_key": "arm_left_wrist_yaw.pos",
-        "pos_scale": 80.0, "rot_scale": 80.0,
-        "max_step_arm": 4.0, "max_step_wrist": 1.5, "max_step_wrist_roll": 0.1,
-        "safe_pan": 80.0, "safe_lift": 60.0, "safe_elbow": 60.0,
-        "safe_wrist_flex": 35.0, "safe_wrist_yaw": 55.0, "safe_wrist_roll": 1.0,
+
+        "pos_scale": 110.0,
+        "rot_scale": 110.0,
+
+        "max_step_arm": 6.0,
+        "max_step_wrist": 1.5,
+        "max_step_wrist_roll": 0.1,
+
+        # 最大绝对边界模式下保留为 100，兼容参数校验和帮助信息。
+        "safe_pan": 100.0,
+        "safe_lift": 100.0,
+        "safe_elbow": 100.0,
+        "safe_wrist_flex": 100.0,
+        "safe_wrist_yaw": 100.0,
+        "safe_wrist_roll": 100.0,
+
         "warning_scale": 1.0,
-        "sign_pan": 1.0, "sign_lift": 1.0, "sign_elbow": 1.0,
-        "sign_wrist_flex": -1.0, "sign_wrist_yaw": -1.0, "sign_wrist_roll": 0.0,
-        "wrist_flex_axis": "roll", "wrist_yaw_axis": "yaw", "wrist_roll_axis": "pitch",
-        "gripper_open_pos": 98.0, "gripper_close_pos": 42.0,
-        "gripper_hard_min": 40.0, "gripper_hard_max": 100.0,
-        "gripper_close_step": 3.0, "gripper_open_step": 3.5, "gripper_curve_gamma": 0.40,
+
+        "sign_pan": 1.0,
+        "sign_lift": 1.0,
+        "sign_elbow": -1.0,
+        "sign_wrist_flex": 1.0,
+        "sign_wrist_yaw": -1.0,
+
+        # 左侧 ID6 故障：保持连接、上力和读取，但 Bridge 不发送运动目标。
+        "sign_wrist_roll": 0.0,
+
+        "wrist_flex_axis": "roll",
+        "wrist_yaw_axis": "yaw",
+        "wrist_roll_axis": "pitch",
+
+        "gripper_open_pos": 98.0,
+        "gripper_close_pos": 42.0,
+        "gripper_hard_min": 40.0,
+        "gripper_hard_max": 100.0,
+        "gripper_close_step": 3.0,
+        "gripper_open_step": 3.5,
+        "gripper_curve_gamma": 0.40,
     }
+
     right = {
-        "enable_key": "r_grip", "trigger_key": "r_trigger",
-        "pan_key": "arm_right_shoulder_pan.pos", "lift_key": "arm_right_shoulder_lift.pos",
-        "elbow_key": "arm_right_elbow_flex.pos", "wrist_flex_key": "arm_right_wrist_flex.pos",
-        "wrist_yaw_key": "arm_right_wrist_yaw.pos", "wrist_roll_key": "arm_right_gripper.pos",
+        "enable_key": "r_grip",
+        "trigger_key": "r_trigger",
+
+        "pan_key": "arm_right_shoulder_pan.pos",
+        "lift_key": "arm_right_shoulder_lift.pos",
+        "elbow_key": "arm_right_elbow_flex.pos",
+
+        "wrist_flex_key": "arm_right_wrist_flex.pos",
+        "wrist_yaw_key": "arm_right_wrist_yaw.pos",
+        "wrist_roll_key": "arm_right_gripper.pos",
+
         "gripper_key": "arm_right_wrist_roll.pos",
-        "pos_scale": 80.0, "rot_scale": 120.0,
-        "max_step_arm": 4.0, "max_step_wrist": 3.0, "max_step_wrist_roll": 1.0,
-        "safe_pan": 60.0, "safe_lift": 45.0, "safe_elbow": 45.0,
-        "safe_wrist_flex": 60.0, "safe_wrist_yaw": 60.0, "safe_wrist_roll": 20.0,
+
+        "pos_scale": 110.0,
+        "rot_scale": 150.0,
+
+        "max_step_arm": 6.0,
+        "max_step_wrist": 3.0,
+        "max_step_wrist_roll": 1.0,
+
+        "safe_pan": 100.0,
+        "safe_lift": 100.0,
+        "safe_elbow": 100.0,
+        "safe_wrist_flex": 100.0,
+        "safe_wrist_yaw": 100.0,
+        "safe_wrist_roll": 100.0,
+
         "warning_scale": 0.5,
-        "sign_pan": 1.0, "sign_lift": 1.0, "sign_elbow": 1.0,
-        "sign_wrist_flex": 1.0, "sign_wrist_yaw": 1.0, "sign_wrist_roll": 1.0,
-        "wrist_flex_axis": "roll", "wrist_yaw_axis": "yaw", "wrist_roll_axis": "pitch",
-        "gripper_open_pos": 60.0, "gripper_close_pos": -16.0,
-        "gripper_hard_min": -18.0, "gripper_hard_max": 62.0,
-        "gripper_close_step": 3.0, "gripper_open_step": 3.5, "gripper_curve_gamma": 0.40,
+
+        "sign_pan": 1.0,
+        "sign_lift": 1.0,
+        "sign_elbow": -1.0,
+        "sign_wrist_flex": 1.0,
+        "sign_wrist_yaw": 1.0,
+        "sign_wrist_roll": 1.0,
+
+        "wrist_flex_axis": "roll",
+        "wrist_yaw_axis": "yaw",
+        "wrist_roll_axis": "pitch",
+
+        "gripper_open_pos": 60.0,
+        "gripper_close_pos": -16.0,
+        "gripper_hard_min": -19.0,
+        "gripper_hard_max": 62.0,
+        "gripper_close_step": 3.0,
+        "gripper_open_step": 3.5,
+        "gripper_curve_gamma": 0.40,
     }
+
     add_side_args(parser, "left", left)
     add_side_args(parser, "right", right)
     return parser.parse_args()
@@ -583,20 +684,89 @@ def run_resets(args: argparse.Namespace, configs: Tuple[SideConfig, ...]) -> Non
 
 def make_joint(observation: Optional[Dict[str, Any]], name: str, key: str,
                safe_range: float, max_step: float, warning: float) -> JointTarget:
+    """
+    使用 LeKiwi 最大绝对归一化边界。
+
+    普通机械臂关节：
+        [-100, 100]
+
+    名称为 arm_*_gripper.pos 的关节：
+        [0, 100]
+
+    safe_range 参数仅为了兼容原命令行接口而保留。
+    """
+    del safe_range
+
+    absolute_limits = {
+        # 左臂普通关节
+        "left_pan": (-100.0, 100.0),
+        "left_lift": (-100.0, 100.0),
+        "left_elbow": (-100.0, 100.0),
+        "left_wrist_flex": (-100.0, 100.0),
+
+        # 左实际 yaw 使用 arm_left_gripper.pos。
+        "left_wrist_yaw": (0.0, 100.0),
+
+        # 左 ID6 保留最大边界，但 sign=0，不发送控制目标。
+        "left_wrist_roll": (-100.0, 100.0),
+
+        # 右臂普通关节
+        "right_pan": (-100.0, 100.0),
+        "right_lift": (-100.0, 100.0),
+        "right_elbow": (-100.0, 100.0),
+        "right_wrist_flex": (-100.0, 100.0),
+        "right_wrist_yaw": (-100.0, 100.0),
+
+        # 右实际 roll 使用 arm_right_gripper.pos。
+        "right_wrist_roll": (0.0, 100.0),
+    }
+
+    if name not in absolute_limits:
+        raise RuntimeError(
+            f"没有为关节配置最大绝对边界：name={name}, key={key}"
+        )
+
     current = 0.0
+
     if observation is not None:
         if key not in observation:
-            raise RuntimeError(f"observation 中不存在：{key}")
+            raise RuntimeError(
+                f"observation 中不存在：{key}"
+            )
+
         current = float(observation[key])
+
+    lower, upper = absolute_limits[name]
+
+    # 容忍标定换算产生的微小浮点误差。
+    tolerance = 0.5
+
+    if current < lower - tolerance or current > upper + tolerance:
+        raise RuntimeError(
+            f"{name} 当前实际位置明显超出 LeKiwi 最大边界："
+            f"key={key}, current={current:.6f}, "
+            f"range=[{lower:.3f}, {upper:.3f}]"
+        )
+
+    # 仅处理不超过 0.5 的浮点误差，不会产生明显动作。
+    target = max(lower, min(upper, current))
+
+    print(
+        f"[FULL_ABS_RANGE] {name}: "
+        f"key={key}, current={current:.3f}, "
+        f"target={target:.3f}, "
+        f"range=[{lower:.3f}, {upper:.3f}]"
+    )
+
     return JointTarget(
-        name=name, key=key, target=current,
-        min_value=current - safe_range,
-        max_value=current + safe_range,
+        name=name,
+        key=key,
+        target=target,
+        min_value=lower,
+        max_value=upper,
         max_step=max_step,
         warning_margin=max(0.0, warning),
     )
-
-
 def build_bundle(c: SideConfig, observation: Optional[Dict[str, Any]]) -> SideBundle:
     w = c.warning_scale
     controller = FullArmController(
@@ -616,8 +786,18 @@ def build_bundle(c: SideConfig, observation: Optional[Dict[str, Any]]) -> SideBu
 
     gripper: Optional[SafeGripperController] = None
     if c.enable_gripper:
-        initial = c.gripper_open_pos if observation is None else float(observation[c.gripper_key])
-        initial = max(c.gripper_hard_min, min(c.gripper_hard_max, initial))
+        initial = (
+        c.gripper_open_pos
+        if observation is None
+        else float(observation[c.gripper_key])
+        )
+
+        if not c.gripper_hard_min <= initial <= c.gripper_hard_max:
+            raise RuntimeError(
+                f"{c.display}夹爪当前值 {initial:.3f} 不在配置范围 "
+                f"[{c.gripper_hard_min:.3f}, {c.gripper_hard_max:.3f}]；"
+                "为防止启动跳变，程序拒绝发送动作"
+        )
         gripper = SafeGripperController(
             key=c.gripper_key, target=initial,
             open_pos=c.gripper_open_pos, close_pos=c.gripper_close_pos,
