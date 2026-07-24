@@ -290,6 +290,11 @@ class LeKiwi(Robot):
             cam.connect()
 
         self.configure()
+
+        # 在任何客户端发送机械臂动作之前，
+        # 清除 left shoulder_lift 遗留的旧 Goal_Position。
+        self._prime_left_shoulder_lift_goal()
+
         logger.info(f"{self} connected.")
 
         self.lift.home()
@@ -421,6 +426,79 @@ class LeKiwi(Robot):
 
 
 
+
+
+    def _prime_left_shoulder_lift_goal(self) -> None:
+        """
+        将左侧 shoulder_lift（ID2）的 Goal_Position
+        同步为当前 Present_Position。
+
+        不改变扭矩，不涉及故障 ID6。
+        """
+        motor = "arm_left_shoulder_lift"
+
+        if motor not in self.left_bus.motors:
+            return
+
+        present_raw = int(
+            self.left_bus.read(
+                "Present_Position",
+                motor,
+                normalize=False,
+            )
+        )
+
+        old_goal_raw = int(
+            self.left_bus.read(
+                "Goal_Position",
+                motor,
+                normalize=False,
+            )
+        )
+
+        torque = int(
+            self.left_bus.read(
+                "Torque_Enable",
+                motor,
+                normalize=False,
+            )
+        )
+
+        print(
+            "[LEFT_LIFT_PRIME] "
+            f"torque={torque}, "
+            f"present_raw={present_raw}, "
+            f"old_goal_raw={old_goal_raw}"
+        )
+
+        # 使用原始值写回，避免任何二次换算。
+        self.left_bus.write(
+            "Goal_Position",
+            motor,
+            present_raw,
+            normalize=False,
+            num_retry=3,
+        )
+
+        verified_goal = int(
+            self.left_bus.read(
+                "Goal_Position",
+                motor,
+                normalize=False,
+            )
+        )
+
+        if abs(verified_goal - present_raw) > 2:
+            raise RuntimeError(
+                "左侧 shoulder_lift 启动目标同步失败："
+                f"present_raw={present_raw}, "
+                f"goal_raw={verified_goal}"
+            )
+
+        print(
+            "[LEFT_LIFT_PRIME] "
+            f"已同步 Goal_Position={verified_goal}"
+        )
 
 
     def configure(self):
@@ -805,7 +883,36 @@ class LeKiwi(Robot):
         #print(f"[{filename}:{lineno}]Sending left_pos:{left_pos}, right_pos:{right_pos}, base_wheel_goal_vel:{base_wheel_goal_vel}")  # debug
     
         if left_pos:
-            self.left_bus.sync_write("Goal_Position", {k.replace(".pos", ""): v for k, v in left_pos.items()})
+            left_commands = {
+                key.replace(".pos", ""): value
+                for key, value in left_pos.items()
+            }
+
+            # shoulder_lift（ID2）单独使用可靠写入。
+            # write() 会等待状态包，避免无确认群写丢包后
+            # 继续保留旧 Goal_Position。
+            left_lift_target = left_commands.pop(
+                "arm_left_shoulder_lift",
+                None,
+            )
+
+            if left_lift_target is not None:
+                self.left_bus.write(
+                    "Goal_Position",
+                    "arm_left_shoulder_lift",
+                    left_lift_target,
+                    normalize=True,
+                    num_retry=3,
+                )
+
+            # 其余左臂关节保持原来的高频群写。
+            # sign=0 的故障 ID6 不会出现在 left_pos 中。
+            if left_commands:
+                self.left_bus.sync_write(
+                    "Goal_Position",
+                    left_commands,
+                    normalize=True,
+                )
         if self.right_bus and right_pos:
             self.right_bus.sync_write("Goal_Position", {k.replace(".pos", ""): v for k, v in right_pos.items()})
         self.left_bus.sync_write("Goal_Velocity", base_wheel_goal_vel)
