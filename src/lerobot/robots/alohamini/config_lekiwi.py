@@ -1,3 +1,7 @@
+
+import json
+import os
+from pathlib import Path
 # Copyright 2024 The HuggingFace Inc. team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,23 +25,45 @@ from ..config import RobotConfig
 
 
 def lekiwi_cameras_config() -> dict[str, CameraConfig]:
-    return {
-         "forward": OpenCVCameraConfig(
-             index_or_path="/dev/video2", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-         ),
-         "backward": OpenCVCameraConfig(
-             index_or_path="/dev/video0", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-         ),
-         #"chest": OpenCVCameraConfig(
-         #    index_or_path="/dev/am_camera_chest", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-         #),
-         #"wrist_left": OpenCVCameraConfig(
-         #    index_or_path="/dev/am_camera_wrist_left", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-         #),
-         #"wrist_right": OpenCVCameraConfig(
-         #    index_or_path="/dev/am_camera_wrist_right", fps=30, width=640, height=480, rotation=Cv2Rotation.NO_ROTATION
-         #),
-    }
+    """从机器本地 JSON 文件加载 AlohaMini 五摄像头稳定映射。"""
+    repo_root = Path(__file__).resolve().parents[4]
+    mapping_path = Path(
+        os.environ.get(
+            "ALOHAMINI_CAMERA_CONFIG",
+            repo_root / "config" / "alohamini_cameras.json",
+        )
+    )
+    if not mapping_path.exists():
+        # 首次安装时允许先运行映射工具；完成映射并重启 Host 后启用五路摄像头。
+        return {}
+
+    payload = json.loads(mapping_path.read_text(encoding="utf-8"))
+    roles = payload.get("roles", payload)
+    required = ("forward", "backward", "chest", "wrist_left", "wrist_right")
+    missing = [camera_name for camera_name in required if camera_name not in roles]
+    if missing:
+        raise RuntimeError(
+            f"摄像头映射 {mapping_path} 缺少：{missing}。"
+            "请重新运行 examples/alohamini/camera_mapping_tool.py"
+        )
+
+    cameras: dict[str, CameraConfig] = {}
+    for camera_name in required:
+        item = roles[camera_name]
+        raw_path = item["path"]
+        index_or_path = int(raw_path) if str(raw_path).isdigit() else Path(raw_path)
+        cameras[camera_name] = OpenCVCameraConfig(
+            index_or_path=index_or_path,
+            fps=int(item.get("fps", 20)),
+            width=int(item.get("width", 640)),
+            height=int(item.get("height", 480)),
+            rotation=Cv2Rotation.NO_ROTATION,
+            fourcc=str(item.get("fourcc", "MJPG")),
+            warmup_s=int(item.get("warmup_s", 8)),
+        )
+    return cameras
+
+
 
 
 @RobotConfig.register_subclass("lekiwi")

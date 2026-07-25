@@ -58,6 +58,9 @@ from quest_arm_safe_bridge import (
     should_log,
 )
 
+from quest_session_recorder import QuestSessionRecorder
+
+
 Vec3 = Tuple[float, float, float]
 AXES = ("roll", "pitch", "yaw")
 
@@ -306,6 +309,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--status-log-interval", type=float, default=1.0)
     parser.add_argument("--limit-log-interval", type=float, default=1.0)
     parser.add_argument("--change-epsilon", type=float, default=0.001)
+
+    record_group = parser.add_mutually_exclusive_group()
+    record_group.add_argument("--record", dest="record", action="store_true")
+    record_group.add_argument("--no-record", dest="record", action="store_false")
+    parser.set_defaults(record=True)
+
+    preview_group = parser.add_mutually_exclusive_group()
+    preview_group.add_argument("--preview", dest="preview", action="store_true")
+    preview_group.add_argument("--no-preview", dest="preview", action="store_false")
+    parser.set_defaults(preview=True)
+
+    parser.add_argument("--record-root", default="/nvme/alohamini_data")
+    parser.add_argument(
+        "--record-task",
+        default="Quest dual-arm mobile teleoperation",
+    )
+    parser.add_argument("--preview-port", type=int, default=8080)
 
     # Quest 摇杆 -> 底盘 / 升降轴。默认符号与当前真机方向测试一致：
     # Quest 上/右为正；机器人前进、右移、顺时针分别需要负 x/y/theta。
@@ -1189,6 +1209,7 @@ def main() -> None:
 
     robot: Optional[LeKiwiClient] = None
     observation: Optional[Dict[str, Any]] = None
+    recorder: Optional[QuestSessionRecorder] = None
 
     try:
         if not args.dry_run:
@@ -1217,6 +1238,19 @@ def main() -> None:
             print_config(b)
             if observation is not None:
                 capture_hold(b, observation)
+
+        if args.record:
+            if robot is None:
+                raise RuntimeError("dry-run 模式不能启用数据记录，请添加 --no-record")
+            recorder = QuestSessionRecorder(
+                robot=robot,
+                root=args.record_root,
+                fps=args.fps,
+                task=args.record_task,
+                preview=args.preview,
+                preview_port=args.preview_port,
+            )
+            print("[RECORD] 记录功能已启用")
 
         state = DualRuntime()
         estop_path = Path(args.estop_file)
@@ -1357,6 +1391,27 @@ def main() -> None:
                     args.change_epsilon,
                 )
 
+            if recorder is not None and observation is not None and latest_payload is not None:
+                try:
+                    recorder.record(
+                        observation=observation,
+                        action=state.last_sent_action,
+                        quest_payload=latest_payload,
+                        packet_age_s=packet_age,
+                        source_addr=latest_addr,
+                        safety={
+                            "timeout_latched": state.timeout_latched,
+                            "estop_latched": state.estop_latched,
+                            "left_enabled": samples.get("left").raw_enabled if "left" in samples else False,
+                            "right_enabled": samples.get("right").raw_enabled if "right" in samples else False,
+                            "base_requested": mobile_sample.base_requested,
+                            "lift_requested": mobile_sample.lift_requested,
+                        },
+                    )
+                except Exception as exc:
+                    print(f"[RECORD][ERROR] {type(exc).__name__}: {exc}")
+                    raise
+
             if should_log(now, state.last_limit_log_time, args.limit_log_interval):
                 for b in bundles:
                     print(f"[LIMIT][{b.config.side}] ", end="")
@@ -1382,6 +1437,12 @@ def main() -> None:
             sock.close()
         except Exception:
             pass
+        if recorder is not None:
+            try:
+                print("[RECORD][CLOSE] 正在完成数据集……")
+                recorder.close()
+            except Exception as exc:
+                print(f"[RECORD][CLOSE][ERROR] {type(exc).__name__}: {exc}")
         if robot is not None:
             try:
                 if robot.is_connected:

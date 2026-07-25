@@ -17,6 +17,7 @@ Provides the OpenCVCamera class for capturing frames from cameras using OpenCV.
 """
 
 import logging
+import numpy as np
 import math
 import os
 import platform
@@ -387,60 +388,143 @@ class OpenCVCamera(Camera):
 
     def _postprocess_image(self, image: NDArray[Any]) -> NDArray[Any]:
         """
-        Applies color conversion, dimension validation, and rotation to a raw frame.
+        对摄像头原始帧进行颜色、尺寸和旋转处理。
 
-        Args:
-            image (np.ndarray): The raw image frame (expected BGR format from OpenCV).
+        部分 Jetson USB 摄像头在多路同时启动时，会在驱动支持的
+        640x360 与 640x480 profile 之间切换。为了保证数据集特征
+        尺寸固定，当实际帧与配置尺寸不同时，采用等比例缩放加黑边，
+        而不是直接终止整个 Host。
 
-        Returns:
-            np.ndarray: The processed image frame.
-
-        Raises:
-            ValueError: If the requested `color_mode` is invalid.
-            RuntimeError: If the raw frame dimensions do not match the configured
-                          `width` and `height`.
+        摄像头读取失败、线程退出等异常仍由读取循环正常处理。
         """
-
         if self.color_mode not in (ColorMode.RGB, ColorMode.BGR):
             raise ValueError(
-                f"Invalid color mode '{self.color_mode}'. Expected {ColorMode.RGB} or {ColorMode.BGR}."
+                f"Invalid color mode '{self.color_mode}'. "
+                f"Expected {ColorMode.RGB} or {ColorMode.BGR}."
+            )
+
+        if image.ndim != 3:
+            raise RuntimeError(
+                f"{self} frame ndim={image.ndim}, expected ndim=3."
             )
 
         h, w, c = image.shape
 
-        if h != self.capture_height or w != self.capture_width:
+        if c != 3:
             raise RuntimeError(
-                f"{self} frame width={w} or height={h} do not match configured width={self.capture_width} or height={self.capture_height}."
+                f"{self} frame channels={c} "
+                "do not match expected 3 channels (RGB/BGR)."
             )
 
-        if c != 3:
-            raise RuntimeError(f"{self} frame channels={c} do not match expected 3 channels (RGB/BGR).")
+        target_width = int(self.capture_width)
+        target_height = int(self.capture_height)
+
+        if h != target_height or w != target_width:
+            # 等比例缩放并补黑边，避免把 16:9 画面强行拉伸为 4:3。
+            scale = min(
+                target_width / float(w),
+                target_height / float(h),
+            )
+
+            resized_width = max(1, int(round(w * scale)))
+            resized_height = max(1, int(round(h * scale)))
+
+            interpolation = (
+                cv2.INTER_AREA
+                if scale < 1.0
+                else cv2.INTER_LINEAR
+            )
+
+            resized = cv2.resize(
+                image,
+                (resized_width, resized_height),
+                interpolation=interpolation,
+            )
+
+            normalized = np.zeros(
+                (target_height, target_width, 3),
+                dtype=image.dtype,
+            )
+
+            x0 = (target_width - resized_width) // 2
+            y0 = (target_height - resized_height) // 2
+
+            normalized[
+                y0:y0 + resized_height,
+                x0:x0 + resized_width,
+            ] = resized
+
+            if not getattr(
+                self,
+                "_frame_size_normalization_reported",
+                False,
+            ):
+                logger.warning(
+                    "[CAMERA_SIZE_NORMALIZE] %s: "
+                    "actual=%dx%d -> configured=%dx%d, "
+                    "mode=letterbox",
+                    self,
+                    w,
+                    h,
+                    target_width,
+                    target_height,
+                )
+                self._frame_size_normalization_reported = True
+
+            image = normalized
 
         processed_image = image
-        if self.color_mode == ColorMode.RGB:
-            processed_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-        if self.rotation in [cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_180]:
-            processed_image = cv2.rotate(processed_image, self.rotation)
+        if self.color_mode == ColorMode.RGB:
+            processed_image = cv2.cvtColor(
+                processed_image,
+                cv2.COLOR_BGR2RGB,
+            )
+
+        if self.rotation in [
+            cv2.ROTATE_90_CLOCKWISE,
+            cv2.ROTATE_90_COUNTERCLOCKWISE,
+            cv2.ROTATE_180,
+        ]:
+            processed_image = cv2.rotate(
+                processed_image,
+                self.rotation,
+            )
 
         return processed_image
 
     def _read_loop(self) -> None:
         """
-        Internal loop run by the background thread for asynchronous reading.
+        摄像头后台读取循环。
 
-        On each iteration:
-        1. Reads a color frame
-        2. Stores result in latest_frame and updates timestamp (thread-safe)
-        3. Sets new_frame_event to notify listeners
+        Jetson 上部分 USB 摄像头打开后，需要约 1～2 秒才会返回首帧。
+        原实现连续读取失败十余次后会立即结束线程，可能在摄像头完成
+        初始化之前就触发退出。
 
-        Stops on DeviceNotConnectedError, logs other errors and continues.
+        当前策略：
+        1. 首帧到来前至少提供 10 秒启动宽限；
+        2. 读取失败后等待 50ms，避免忙循环瞬间耗尽重试次数；
+        3. 首帧到来后，只有连续 3 秒没有成功帧才停止线程；
+        4. 日志按 1 秒限频，避免刷屏。
         """
-        if self.stop_event is None:
-            raise RuntimeError(f"{self}: stop_event is not initialized before starting read loop.")
+        stop_event = self.stop_event
+        if stop_event is None:
+            raise RuntimeError(
+                f"{self}: stop_event is not initialized before starting read loop."
+            )
 
+        startup_grace_s = max(
+            10.0,
+            float(getattr(self, "warmup_s", 1.0)) + 2.0,
+        )
+        startup_started_t = time.monotonic()
+        startup_deadline_t = startup_started_t + startup_grace_s
+
+        last_success_t = None
+        last_warning_t = 0.0
         failure_count = 0
-        while not self.stop_event.is_set():
+
+        while not stop_event.is_set():
             try:
                 raw_frame = self._read_from_hardware()
                 processed_frame = self._postprocess_image(raw_frame)
@@ -449,17 +533,55 @@ class OpenCVCamera(Camera):
                 with self.frame_lock:
                     self.latest_frame = processed_frame
                     self.latest_timestamp = capture_time
+
                 self.new_frame_event.set()
+
+                last_success_t = time.monotonic()
                 failure_count = 0
 
             except DeviceNotConnectedError:
                 break
-            except Exception as e:
-                if failure_count <= 10:
-                    failure_count += 1
-                    logger.warning(f"Error reading frame in background thread for {self}: {e}")
+
+            except Exception as exc:
+                now = time.monotonic()
+                failure_count += 1
+
+                if last_success_t is None:
+                    phase = "startup"
+                    no_frame_s = now - startup_started_t
+                    exhausted = now >= startup_deadline_t
                 else:
-                    raise RuntimeError(f"{self} exceeded maximum consecutive read failures.") from e
+                    phase = "running"
+                    no_frame_s = now - last_success_t
+                    exhausted = no_frame_s >= 3.0
+
+                if now - last_warning_t >= 1.0:
+                    logger.warning(
+                        "Camera read retry for %s: "
+                        "phase=%s, failures=%d, no_frame=%.2fs, error=%s",
+                        self,
+                        phase,
+                        failure_count,
+                        no_frame_s,
+                        exc,
+                    )
+                    last_warning_t = now
+
+                if exhausted:
+                    logger.error(
+                        "%s stopped after %.2fs without a valid frame "
+                        "(phase=%s, consecutive_failures=%d).",
+                        self,
+                        no_frame_s,
+                        phase,
+                        failure_count,
+                    )
+                    # 不在 daemon 线程中重新抛异常，避免解释器退出时出现：
+                    # FATAL: exception not rethrown / 已放弃（核心已转储）
+                    return
+
+                # 防止 read() 快速返回 False 时形成忙循环。
+                time.sleep(0.05)
 
     def _start_read_thread(self) -> None:
         """Starts or restarts the background read thread if it's not running."""

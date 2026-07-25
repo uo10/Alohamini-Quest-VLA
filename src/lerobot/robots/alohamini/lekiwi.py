@@ -235,6 +235,29 @@ class LeKiwi(Robot):
 
         self._last_currents_log_t = 0.0
 
+        # 左右机械臂位置读取缓存。
+        #
+        # 完整摄像头和数据记录模式会增加系统调度负载，
+        # USB 串口偶尔可能出现单次无状态包。单次抖动不应直接
+        # 终止 Host，但通信异常期间也不能继续发送新的动作目标。
+        self._arm_pos_cache: dict[str, dict[str, float]] = {
+            "left": {},
+            "right": {},
+        }
+        self._arm_pos_comm_fail_count: dict[str, int] = {
+            "left": 0,
+            "right": 0,
+        }
+        self._arm_pos_comm_fail_limit = 10
+        self._arm_bus_degraded: dict[str, bool] = {
+            "left": False,
+            "right": False,
+        }
+        self._last_arm_pos_warning_t: dict[str, float] = {
+            "left": 0.0,
+            "right": 0.0,
+        }
+
 
     @property
     def _state_ft(self) -> dict[str, type]:
@@ -709,6 +732,99 @@ class LeKiwi(Robot):
         except Exception:
             return 0.0
         
+    def _read_arm_positions_resilient(
+        self,
+        side: str,
+    ) -> dict[str, float]:
+        """
+        可靠读取一侧机械臂位置。
+
+        单次通信失败：
+        - 使用上一帧有效位置；
+        - 标记该侧总线降级；
+        - send_action 暂停向该侧写入新目标。
+
+        成功读取后自动恢复。连续多次失败才抛出异常，
+        避免瞬时 USB/串口抖动直接结束 Host。
+        """
+        if side == "left":
+            bus = self.left_bus
+            motors = self.left_arm_motors
+        elif side == "right":
+            bus = self.right_bus
+            motors = self.right_arm_motors
+        else:
+            raise ValueError(f"Unknown arm side: {side}")
+
+        if bus is None or not motors:
+            return {}
+
+        try:
+            values = bus.sync_read(
+                "Present_Position",
+                motors,
+            )
+
+            result = {
+                name: float(value)
+                for name, value in values.items()
+            }
+
+            previous_failures = (
+                self._arm_pos_comm_fail_count[side]
+            )
+
+            self._arm_pos_cache[side] = dict(result)
+            self._arm_pos_comm_fail_count[side] = 0
+            self._arm_bus_degraded[side] = False
+
+            if previous_failures > 0:
+                print(
+                    f"[BUS][{side.upper()}_ARM_RECOVERED] "
+                    f"位置读取已恢复，"
+                    f"此前连续失败 {previous_failures} 次"
+                )
+
+            return result
+
+        except ConnectionError as exc:
+            self._arm_pos_comm_fail_count[side] += 1
+            failures = self._arm_pos_comm_fail_count[side]
+            self._arm_bus_degraded[side] = True
+
+            now = time.monotonic()
+
+            if (
+                now
+                - self._last_arm_pos_warning_t[side]
+                >= 1.0
+            ):
+                print(
+                    f"[BUS][{side.upper()}_ARM_READ_WARN] "
+                    f"Present_Position 读取失败 "
+                    f"({failures}/"
+                    f"{self._arm_pos_comm_fail_limit}): "
+                    f"{exc}"
+                )
+                self._last_arm_pos_warning_t[side] = now
+
+            cache = self._arm_pos_cache[side]
+
+            if (
+                cache
+                and failures
+                < self._arm_pos_comm_fail_limit
+            ):
+                # 返回上一帧状态，但对应侧动作写入会被暂停。
+                return dict(cache)
+
+            print(
+                f"[BUS][{side.upper()}_ARM_READ_FATAL] "
+                f"连续 {failures} 次无法读取机械臂位置"
+            )
+            raise
+
+
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
         # Read actuators position for arm and vel for base
@@ -716,10 +832,8 @@ class LeKiwi(Robot):
         # arm_pos = self.left_bus.sync_read("Present_Position", self.arm_motors)
 
         #print(f"Left arm motors: {self.left_arm_motors}, Right arm motors: {self.right_arm_motors}")  # debug
-        left_pos = (
-            self.left_bus.sync_read("Present_Position", self.left_arm_motors)
-            if self.left_arm_motors
-            else {}
+        left_pos = self._read_arm_positions_resilient(
+            "left"
         )
 
 
@@ -731,10 +845,8 @@ class LeKiwi(Robot):
             base_wheel_vel["base_right_wheel"],
         )
 
-        right_pos = (
-            self.right_bus.sync_read("Present_Position", self.right_arm_motors)
-            if self.right_bus and self.right_arm_motors
-            else {}
+        right_pos = self._read_arm_positions_resilient(
+            "right"
         )
 
         left_arm_state = {f"{k}.pos": v for k, v in left_pos.items()}
@@ -832,6 +944,14 @@ class LeKiwi(Robot):
         left_pos  = {k: v for k, v in action.items() if k.endswith(".pos") and k.startswith("arm_left_")}
         right_pos = {k: v for k, v in action.items() if k.endswith(".pos") and k.startswith("arm_right_")}
 
+        # 某侧位置读取正在降级时，不向该侧继续写新目标。
+        # 舵机维持此前目标，等待通信恢复。
+        if self._arm_bus_degraded.get("left", False):
+            left_pos = {}
+
+        if self._arm_bus_degraded.get("right", False):
+            right_pos = {}
+
 
         base_goal_vel = {k: v for k, v in action.items() if k.endswith(".vel")}
 
@@ -863,14 +983,40 @@ class LeKiwi(Robot):
         self.lift.apply_action(action)
 
         if left_pos and self.config.max_relative_target is not None:
-            present_left = self.left_bus.sync_read("Present_Position", self.left_arm_motors)  # left_arm_*
-            gp_left = {k: (v, present_left[k.replace(".pos", "")]) for k, v in left_pos.items()}
-            left_pos = ensure_safe_goal_position(gp_left, self.config.max_relative_target)
+            present_left = self._arm_pos_cache["left"]
+            if not present_left:
+                present_left = self._read_arm_positions_resilient(
+                    "left"
+                )
+            gp_left = {
+                k: (
+                    v,
+                    present_left[k.replace(".pos", "")],
+                )
+                for k, v in left_pos.items()
+            }
+            left_pos = ensure_safe_goal_position(
+                gp_left,
+                self.config.max_relative_target,
+            )
 
         if self.right_bus and right_pos and self.config.max_relative_target is not None:
-            present_right = self.right_bus.sync_read("Present_Position", self.right_arm_motors)
-            gp_right = {k: (v, present_right[k.replace(".pos", "")]) for k, v in right_pos.items()}
-            right_pos = ensure_safe_goal_position(gp_right, self.config.max_relative_target)
+            present_right = self._arm_pos_cache["right"]
+            if not present_right:
+                present_right = self._read_arm_positions_resilient(
+                    "right"
+                )
+            gp_right = {
+                k: (
+                    v,
+                    present_right[k.replace(".pos", "")],
+                )
+                for k, v in right_pos.items()
+            }
+            right_pos = ensure_safe_goal_position(
+                gp_right,
+                self.config.max_relative_target,
+            )
 
 
         # Send goal position to the actuators
