@@ -33,6 +33,7 @@ from lerobot.motors.feetech import (
     FeetechMotorsBus,
     OperatingMode,
 )
+from lerobot.motors.feetech.tables import STS_CURRENT_MA_PER_COUNT
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -1091,23 +1092,23 @@ class LeKiwi(Robot):
     ):
         """读取电流并执行过流保护。"""
 
-        scale = 6.5
-
-        left_curr_raw = self.left_bus.sync_read(
+        left_current_counts = self.left_bus.sync_read(
             "Present_Current",
             list(self.left_bus.motors.keys()),
+            normalize=False,
         )
 
-        right_curr_raw = {}
+        right_current_counts = {}
         if getattr(self, "right_bus", None):
-            right_curr_raw = self.right_bus.sync_read(
+            right_current_counts = self.right_bus.sync_read(
                 "Present_Current",
                 list(self.right_bus.motors.keys()),
+                normalize=False,
             )
 
-        all_currents = {
-            **left_curr_raw,
-            **right_curr_raw,
+        currents_ma = {
+            name: abs(count) * STS_CURRENT_MA_PER_COUNT
+            for name, count in chain(left_current_counts.items(), right_current_counts.items())
         }
 
         if not hasattr(self, "_overcurrent_count"):
@@ -1138,21 +1139,15 @@ class LeKiwi(Robot):
             print_currents
             and now - last_log >= 1.0
         ):
-            left_arr = [
-                int(float(raw) * scale)
-                for raw in left_curr_raw.values()
-            ]
+            left_arr = [int(currents_ma[name]) for name in left_current_counts]
 
             print(
                 f"[Currents][left_bus] "
                 f"{left_arr}"
             )
 
-            if right_curr_raw:
-                right_arr = [
-                    int(float(raw) * scale)
-                    for raw in right_curr_raw.values()
-                ]
+            if right_current_counts:
+                right_arr = [int(currents_ma[name]) for name in right_current_counts]
 
                 print(
                     f"[Currents][right_bus] "
@@ -1163,9 +1158,7 @@ class LeKiwi(Robot):
 
         non_lift_trip = None
 
-        for name, raw in all_currents.items():
-            current_ma = float(raw) * scale
-
+        for name, current_ma in currents_ma.items():
             # 升降故障已经锁存后，不再重复累计和刷屏。
             if (
                 name == "lift_axis"
@@ -1257,13 +1250,7 @@ class LeKiwi(Robot):
 
             sys.exit(1)
 
-        return {
-            name: round(
-                float(raw) * scale,
-                1,
-            )
-            for name, raw in all_currents.items()
-        }
+        return {name: round(current_ma, 1) for name, current_ma in currents_ma.items()}
 
     @check_if_not_connected
     def disconnect(self):

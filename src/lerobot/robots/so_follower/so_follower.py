@@ -206,7 +206,7 @@ class SOFollower(Robot):
 
         try:
             currents = self.bus.sync_read("Present_Current")
-            currents_ma = {motor: val * 6.5 for motor, val in currents.items()}
+            currents_ma = {motor: abs(val) * 6.5 for motor, val in currents.items()}
             now = time.perf_counter()
             if now - self._last_current_print_ts >= 0.5:
                 self._last_current_print_ts = now

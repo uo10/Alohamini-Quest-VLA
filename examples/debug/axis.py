@@ -84,7 +84,7 @@ def main():
                 if raw_current_ma is None:
                     raw_current_ma = 0
                 else:
-                    current_ma = raw_current_ma * 6.5
+                    current_ma = abs(raw_current_ma) * 6.5
                     print(f"[DEBUG] Present_Current={current_ma} mA")  # debug
             except Exception:
                 raw_current_ma = 0

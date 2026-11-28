@@ -11,6 +11,7 @@ class BusLike(Protocol):
 
 from lerobot.motors import Motor, MotorNormMode
 from lerobot.motors.feetech import OperatingMode
+from lerobot.motors.feetech.tables import STS_CURRENT_MA_PER_COUNT
 
 
 @dataclass
@@ -116,11 +117,10 @@ class LiftAxis:
             moved = abs(now_tick - last_tick) > 10
             last_tick = now_tick
             cur_ma = 0
-            raw_cur_ma = 0
             if use_current:
                 try: 
-                    raw_cur_ma = int(self._bus.read("Present_Current", name, normalize=False))
-                    cur_ma = raw_cur_ma * 6.5
+                    current_counts = self._bus.read("Present_Current", name, normalize=False)
+                    cur_ma = abs(current_counts) * STS_CURRENT_MA_PER_COUNT
                     print(f"[lift_axis.home] Present_Current={cur_ma} mA")  # debug
                     print(f"[lift_axis.home] Present_Position={now_tick} ticks")  # debug
 
