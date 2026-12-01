@@ -29,7 +29,7 @@ class LiftAxisConfig:
     soft_max_mm: float = 600        # Lift travel range
     descent_floor_mm: float = 5.0   # Hard lower guard: refuse downward motion below this height
 
-    # Homing (drive downward to the hard stop, then zero at the stop)
+    # Homing (drive downward to the hard stop, then zero above it)
     home_down_speed: int = 250      # Downward target velocity in velocity mode
     home_stall_current_ma: int = 150  # Sustained current that indicates the hard stop
     home_stall_speed_ticks_s: float = 40.0  # At or below this speed counts as stopped
@@ -39,8 +39,18 @@ class LiftAxisConfig:
     home_timeout_s: float = 90.0     # Max descent time before failing
     home_sample_interval_s: float = 0.05
     home_settle_s: float = 0.2
-    # Reserved: a rebound would move the zero point off the hard stop.
+
+    # The lift is backdrivable (it slides down when torque is off), so pressing
+    # into the bottom stop draws a large holding current. Back off, verify the
+    # holding current, and fail safe by returning to the stop and disabling torque.
     home_backoff_deg: float = 5.0
+    home_backoff_speed: int = 100
+    home_backoff_grace_s: float = 0.2
+    home_backoff_max_current_ma: int = 1500
+    home_hold_check_s: float = 0.5
+    home_hold_check_interval_s: float = 0.1
+    home_hold_current_limit_ma: int = 1500
+    home_return_timeout_s: float = 5.0
 
     # Velocity closed-loop gains
     kp_vel: float = 15              # (target speed units / mm)
@@ -72,6 +82,7 @@ class LiftAxis:
         self._extended_ticks: float = 0.0  # cumulative total
         # Zero reference (extended angle)
         self._z0_deg: float = 0.0
+        self._last_height_mm: float = 0.0
 
         self._configured = False
 
@@ -102,10 +113,18 @@ class LiftAxis:
         return self.cfg.dir_sign * self._extended_ticks * self._deg_per_tick 
 
     def get_height_mm(self) -> float:
-        if not self.enabled: return 0.0
-        self._update_extended_ticks()
+        if not self.enabled:
+            return 0.0
+        try:
+            self._update_extended_ticks()
+        except Exception as exc:
+            print(
+                "[LiftAxis] WARN: Present_Position read failed; "
+                f"using last height: {exc}"
+            )
+            return self._last_height_mm
         raw_mm = (self._extended_deg() - self._z0_deg) * self._mm_per_deg
-        #print(f"[lift_axis.get_height_mm] raw_mm={raw_mm:.2f}, extended_deg={self._extended_deg():.2f}, z0_deg={self._z0_deg:.2f}")  # debug
+        self._last_height_mm = raw_mm
         return raw_mm
 
     def _read_current_ma(self, name: str) -> float | None:
@@ -140,14 +159,96 @@ class LiftAxis:
             + (f": {last_error}" if last_error is not None else "")
         )
 
-    # Homing (down to the hard stop, then zero at the stop)
+    def _backoff_after_stop(self, name: str, stop_tick: float) -> tuple[bool, float]:
+        """Move up by home_backoff_deg after reaching the bottom stop.
+
+        Returns (moved_away_from_stop, peak_current_ma). The peak current is
+        checked only after a short grace period so the motor can unload the
+        stop before the reading is trusted.
+        """
+        backoff_ticks = self.cfg.home_backoff_deg / 360.0 * self._ticks_per_rev
+        if backoff_ticks <= 0:
+            return True, 0.0
+
+        start_tick = self._extended_ticks
+        start_t = time.monotonic()
+        timeout = max(
+            1.0,
+            backoff_ticks / max(self.cfg.home_backoff_speed, 1) * 4.0,
+        )
+        peak_ma = 0.0
+        self._bus.write("Goal_Velocity", name, -abs(self.cfg.home_backoff_speed))
+        try:
+            while True:
+                time.sleep(self.cfg.home_sample_interval_s)
+                self._update_extended_ticks()
+                elapsed = time.monotonic() - start_t
+
+                cur_ma = self._read_current_ma(name)
+                if cur_ma is not None:
+                    peak_ma = max(peak_ma, cur_ma)
+                    if (
+                        elapsed >= self.cfg.home_backoff_grace_s
+                        and cur_ma >= self.cfg.home_backoff_max_current_ma
+                    ):
+                        return False, peak_ma
+
+                moved_up_ticks = start_tick - self._extended_ticks
+                if moved_up_ticks >= backoff_ticks:
+                    return True, peak_ma
+                if elapsed >= timeout:
+                    return False, peak_ma
+        finally:
+            self._stop_velocity(name)
+
+    def _check_hold_current(self, name: str) -> float | None:
+        """Return the peak holding current in mA, or None if feedback is missing."""
+        count = max(
+            1,
+            int(round(self.cfg.home_hold_check_s / self.cfg.home_hold_check_interval_s)),
+        )
+        peak_ma = 0.0
+        for _ in range(count):
+            time.sleep(self.cfg.home_hold_check_interval_s)
+            cur_ma = self._read_current_ma(name)
+            if cur_ma is None:
+                return None
+            peak_ma = max(peak_ma, cur_ma)
+        return peak_ma
+
+    def _return_to_stop(self, name: str, stop_tick: float) -> bool:
+        """Drive down until the recorded stop position, then stop motion.
+
+        Torque is left enabled; the caller decides whether disabling it is safe.
+        Returns True when the recorded stop was reached.
+        """
+        reached = self._extended_ticks >= stop_tick - 2.0
+        start_t = time.monotonic()
+        if not reached:
+            self._bus.write("Goal_Velocity", name, abs(self.cfg.home_backoff_speed))
+        try:
+            while not reached:
+                time.sleep(self.cfg.home_sample_interval_s)
+                self._update_extended_ticks()
+                if self._extended_ticks >= stop_tick - 2.0:
+                    reached = True
+                    break
+                if time.monotonic() - start_t >= self.cfg.home_return_timeout_s:
+                    break
+        finally:
+            self._stop_velocity(name)
+        return reached
+
+    # Homing (down to the hard stop, then zero above it)
     def home(self, use_current: bool = True) -> None:
-        """Drive downward and set the hard-stop position as zero.
+        """Drive downward, confirm the bottom stop, back off, and set zero.
 
         The stop is confirmed only when the measured speed stays near zero
         and the current stays above the stall threshold for a sustained
-        period. If the stop cannot be confirmed, the zero is left unchanged
-        and RuntimeError is raised.
+        period. Because the lift is backdrivable, the carriage is backed off
+        by home_backoff_deg and the holding current is verified before the
+        zero is set. On failure the carriage is returned to the stop and
+        torque is disabled there; RuntimeError is raised.
         """
         if not self.enabled:
             return
@@ -243,10 +344,71 @@ class LiftAxis:
                 "请检查升降是否卡住或启动位置是否异常"
             )
 
+        stop_tick = self._extended_ticks
+
+        if not use_current:
+            # Without current feedback the holding current cannot be verified.
+            # The bottom stop bears the load, so leave torque disabled there.
+            time.sleep(self.cfg.home_settle_s)
+            self._update_extended_ticks()
+            self._z0_deg = self._extended_deg()
+            self._bus.write("Torque_Enable", name, 0)
+            print(
+                "Lift homing stopped at the bottom stop; "
+                "torque disabled (no current feedback)"
+            )
+            print(f"Extended ticks after homing: {self._extended_ticks:.1f}")
+            h_now = self.get_height_mm()
+            print(
+                f"[home] set-zero z0_deg={self._z0_deg:.2f}, "
+                f"height_now={h_now:.2f} mm"
+            )
+            return
+
+        backoff_ok, backoff_peak_ma = self._backoff_after_stop(name, stop_tick)
+        if not backoff_ok:
+            reached = self._return_to_stop(name, stop_tick)
+            if reached:
+                self._bus.write("Torque_Enable", name, 0)
+            raise RuntimeError(
+                "升降回退失败或回退电流过高"
+                f"（peak={backoff_peak_ma:.0f} mA, reached_stop={reached}）；"
+                + (
+                    "已回到最低位并卸力"
+                    if reached
+                    else "扭矩仍保持且未回到最低位，请现场检查"
+                )
+            )
+
         time.sleep(self.cfg.home_settle_s)
+        hold_ma = self._check_hold_current(name)
+        if hold_ma is None or hold_ma >= self.cfg.home_hold_current_limit_ma:
+            reached = self._return_to_stop(name, stop_tick)
+            if reached:
+                self._bus.write("Torque_Enable", name, 0)
+            reason = (
+                "保持电流反馈不可用"
+                if hold_ma is None
+                else f"保持电流 {hold_ma:.0f} mA"
+            )
+            raise RuntimeError(
+                f"升降{reason}，超过安全上限 "
+                f"{self.cfg.home_hold_current_limit_ma} mA；"
+                + (
+                    "已回到最低位并卸力"
+                    if reached
+                    else "扭矩仍保持且未回到最低位，请现场检查"
+                )
+            )
+
         self._update_extended_ticks()
         self._z0_deg = self._extended_deg()
         print("Lift homing stopped; torque remains enabled")
+        print(
+            f"[home] backoff_peak={backoff_peak_ma:.0f} mA "
+            f"hold={hold_ma:.0f} mA "
+            f"(limit {self.cfg.home_hold_current_limit_ma} mA)"
+        )
         print(f"Extended ticks after homing: {self._extended_ticks:.1f}")
         h_now = self.get_height_mm()
         print(
