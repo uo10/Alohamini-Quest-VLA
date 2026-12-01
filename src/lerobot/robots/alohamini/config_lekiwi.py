@@ -83,6 +83,10 @@ class LeKiwiConfig(RobotConfig):
     # the number of motors in your follower arms.
     max_relative_target: int | None = None
 
+    # 阶段一诊断：写入逐电机电流与反馈时序的 JSONL 文件。
+    # 默认关闭；只读记录，不改变任何保护判定或动作。
+    current_diagnostics_path: str | None = None
+
     cameras: dict[str, CameraConfig] = field(default_factory=lekiwi_cameras_config)
 
     # Set to `True` for backward compatibility with previous policies/dataset

@@ -38,6 +38,7 @@ from lerobot.motors.feetech.tables import STS_CURRENT_MA_PER_COUNT
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
 from .config_lekiwi import LeKiwiConfig
+from .current_diagnostics import CurrentDiagnostics
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +237,41 @@ class LeKiwi(Robot):
 
         self._last_currents_log_t = 0.0
 
+        # 阶段一诊断：默认关闭，只记录读数与时序，不改变保护判定。
+        self._diagnostics: CurrentDiagnostics | None = None
+        diagnostics_path = getattr(config, "current_diagnostics_path", None)
+        if diagnostics_path:
+            try:
+                self._diagnostics = CurrentDiagnostics(diagnostics_path)
+            except OSError as exc:
+                print(
+                    "[CurrentDiagnostics] "
+                    f"无法创建诊断文件，已停用：{exc}"
+                )
+            else:
+                self._diagnostics.record_event(
+                    "session_start",
+                    robot_model=config.robot_model,
+                    current_poll_interval_ms=self._current_poll_interval_s * 1e3,
+                    overcurrent_trip_n=self._overcurrent_trip_n,
+                    current_ma_per_count=STS_CURRENT_MA_PER_COUNT,
+                )
+
+        # 诊断关联状态：最近实际下发目标、位置采样与派生速度。
+        self._diag_goal: dict[str, float] = {}
+        self._diag_goal_t: dict[str, float] = {}
+        self._diag_goal_unit: dict[str, str] = {}
+        self._diag_pos: dict[str, float] = {}
+        self._diag_pos_t: dict[str, float] = {}
+        self._diag_speed: dict[str, float] = {}
+        self._diag_base_vel_raw: dict[str, float] = {}
+        self._diag_lift_height_mm: float | None = None
+        self._diag_lift_height_t: float | None = None
+        self._diag_lift_speed_mm_s: float | None = None
+        self._diag_lift_vel_raw: float | None = None
+        self._diag_send_action_ms: float | None = None
+        self._diag_current_read_ms: float | None = None
+
         # 左右机械臂位置读取缓存。
         #
         # 完整摄像头和数据记录模式会增加系统调度负载，
@@ -293,6 +329,10 @@ class LeKiwi(Robot):
     # def is_connected(self) -> bool:
     #     return self.left_bus.is_connected and all(cam.is_connected for cam in self.cameras.values())
     
+    @property
+    def diagnostics(self) -> CurrentDiagnostics | None:
+        return self._diagnostics
+
     @property
     def is_connected(self) -> bool:
         cams_ok = all(cam.is_connected for cam in self.cameras.values())
@@ -779,12 +819,34 @@ class LeKiwi(Robot):
             self._arm_pos_comm_fail_count[side] = 0
             self._arm_bus_degraded[side] = False
 
+            if self._diagnostics is not None:
+                now_mono = time.monotonic()
+                for name, value in result.items():
+                    previous_t = self._diag_pos_t.get(name)
+                    previous_value = self._diag_pos.get(name)
+                    if (
+                        previous_t is not None
+                        and previous_value is not None
+                        and 0.0 < now_mono - previous_t <= 1.0
+                    ):
+                        self._diag_speed[name] = (
+                            value - previous_value
+                        ) / (now_mono - previous_t)
+                    self._diag_pos_t[name] = now_mono
+                    self._diag_pos[name] = value
+
             if previous_failures > 0:
                 print(
                     f"[BUS][{side.upper()}_ARM_RECOVERED] "
                     f"位置读取已恢复，"
                     f"此前连续失败 {previous_failures} 次"
                 )
+                if self._diagnostics is not None:
+                    self._diagnostics.record_event(
+                        "arm_pos_recovered",
+                        side=side,
+                        previous_failures=previous_failures,
+                    )
 
             return result
 
@@ -808,6 +870,14 @@ class LeKiwi(Robot):
                     f"{exc}"
                 )
                 self._last_arm_pos_warning_t[side] = now
+                if self._diagnostics is not None:
+                    self._diagnostics.record_event(
+                        "arm_pos_read_failed",
+                        side=side,
+                        failures=failures,
+                        fail_limit=self._arm_pos_comm_fail_limit,
+                        error=str(exc),
+                    )
 
             cache = self._arm_pos_cache[side]
 
@@ -823,20 +893,26 @@ class LeKiwi(Robot):
                 f"[BUS][{side.upper()}_ARM_READ_FATAL] "
                 f"连续 {failures} 次无法读取机械臂位置"
             )
+            if self._diagnostics is not None:
+                self._diagnostics.record_event(
+                    "arm_pos_read_fatal",
+                    side=side,
+                    failures=failures,
+                )
             raise
 
 
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
         # Read actuators position for arm and vel for base
-        start = time.perf_counter()
+        loop_start = time.perf_counter()
         # arm_pos = self.left_bus.sync_read("Present_Position", self.arm_motors)
 
         #print(f"Left arm motors: {self.left_arm_motors}, Right arm motors: {self.right_arm_motors}")  # debug
         left_pos = self._read_arm_positions_resilient(
             "left"
         )
-
+        t_left_end = time.perf_counter()
 
         base_wheel_vel = self.left_bus.sync_read("Present_Velocity", self.base_motors)
 
@@ -845,19 +921,50 @@ class LeKiwi(Robot):
             base_wheel_vel["base_back_wheel"],
             base_wheel_vel["base_right_wheel"],
         )
+        t_base_end = time.perf_counter()
 
         right_pos = self._read_arm_positions_resilient(
             "right"
         )
+        t_right_end = time.perf_counter()
 
         left_arm_state = {f"{k}.pos": v for k, v in left_pos.items()}
         right_arm_state = {f"{k}.pos": v for k, v in right_pos.items()}
 
         obs_dict = {**left_arm_state, **right_arm_state,**base_vel}
         self.lift.contribute_observation(obs_dict)
+        t_lift_end = time.perf_counter()
         #print(f"Observation dict so far: {obs_dict}")  # debug
 
-        dt_ms = (time.perf_counter() - start) * 1e3
+        if self._diagnostics is not None:
+            now_mono = time.monotonic()
+            self._diag_base_vel_raw = {
+                name: float(value) for name, value in base_wheel_vel.items()
+            }
+
+            lift_height = obs_dict.get("lift_axis.height_mm")
+            lift_velocity = obs_dict.get("lift_axis.vel")
+            if lift_velocity is not None:
+                try:
+                    self._diag_lift_vel_raw = float(lift_velocity)
+                except (TypeError, ValueError):
+                    self._diag_lift_vel_raw = None
+            if lift_height is not None:
+                lift_height = float(lift_height)
+                previous_t = self._diag_lift_height_t
+                previous_height = self._diag_lift_height_mm
+                if (
+                    previous_t is not None
+                    and previous_height is not None
+                    and 0.0 < now_mono - previous_t <= 1.0
+                ):
+                    self._diag_lift_speed_mm_s = (
+                        lift_height - previous_height
+                    ) / (now_mono - previous_t)
+                self._diag_lift_height_mm = lift_height
+                self._diag_lift_height_t = now_mono
+
+        dt_ms = (time.perf_counter() - loop_start) * 1e3
         logger.debug(f"{self} read state: {dt_ms:.1f}ms")
 
         # ============================================================
@@ -865,10 +972,11 @@ class LeKiwi(Robot):
         # 都对左右总线执行一次全电机 Present_Current 读取。
         # ============================================================
         current_poll_now = time.monotonic()
+        poll_interval_s = current_poll_now - self._last_current_poll_t
+        current_read_ms = None
 
         if (
-            current_poll_now
-            - self._last_current_poll_t
+            poll_interval_s
             >= self._current_poll_interval_s
         ):
             self._last_current_poll_t = current_poll_now
@@ -877,7 +985,9 @@ class LeKiwi(Robot):
                 self.read_and_check_currents(
                     limit_ma=2000,
                     print_currents=True,
+                    poll_interval_s=poll_interval_s,
                 )
+                current_read_ms = self._diag_current_read_ms
 
                 # 本轮成功后清除通信失败计数。
                 if self._current_comm_fail_count > 0:
@@ -885,6 +995,11 @@ class LeKiwi(Robot):
                         "[BUS][RECOVERED] "
                         "电流状态读取已恢复"
                     )
+                    if self._diagnostics is not None:
+                        self._diagnostics.record_event(
+                            "current_read_recovered",
+                            previous_failures=self._current_comm_fail_count,
+                        )
 
                 self._current_comm_fail_count = 0
 
@@ -898,6 +1013,13 @@ class LeKiwi(Robot):
                     f"{self._current_comm_fail_limit}): "
                     f"{exc}"
                 )
+                if self._diagnostics is not None:
+                    self._diagnostics.record_event(
+                        "current_read_failed",
+                        failures=self._current_comm_fail_count,
+                        fail_limit=self._current_comm_fail_limit,
+                        error=str(exc),
+                    )
 
                 # 一次错误可能只是瞬时损坏包；
                 # 连续多次失败才认为总线已经不可靠。
@@ -910,6 +1032,12 @@ class LeKiwi(Robot):
                         "连续多次无法可靠读取电流，"
                         "停止底盘并退出 Host"
                     )
+                    if self._diagnostics is not None:
+                        self._diagnostics.record_event(
+                            "current_read_fatal",
+                            failures=self._current_comm_fail_count,
+                            error=str(exc),
+                        )
 
                     try:
                         self.stop_base()
@@ -919,11 +1047,30 @@ class LeKiwi(Robot):
                     raise
 
         # Capture images from cameras
+        camera_ms: dict[str, float] = {}
         for cam_key, cam in self.cameras.items():
             start = time.perf_counter()
             obs_dict[cam_key] = cam.async_read()
             dt_ms = (time.perf_counter() - start) * 1e3
+            camera_ms[cam_key] = dt_ms
             logger.debug(f"{self} read {cam_key}: {dt_ms:.1f}ms")
+
+        if self._diagnostics is not None:
+            self._diagnostics.record_loop(
+                loop_kind="robot",
+                loop_ms=(time.perf_counter() - loop_start) * 1e3,
+                arm_left_ms=(t_left_end - loop_start) * 1e3,
+                base_ms=(t_base_end - t_left_end) * 1e3,
+                arm_right_ms=(t_right_end - t_base_end) * 1e3,
+                lift_ms=(t_lift_end - t_right_end) * 1e3,
+                current_poll_ms=current_read_ms,
+                cameras_ms=camera_ms,
+                cameras_total_ms=sum(camera_ms.values()),
+                send_action_ms=self._diag_send_action_ms,
+                arm_left_degraded=self._arm_bus_degraded.get("left", False),
+                arm_right_degraded=self._arm_bus_degraded.get("right", False),
+            )
+            self._diag_send_action_ms = None
 
         return obs_dict
 
@@ -941,6 +1088,7 @@ class LeKiwi(Robot):
         Returns:
             np.ndarray: the action sent to the motors, potentially clipped.
         """
+        send_start = time.perf_counter()
         # arm_goal_pos = {k: v for k, v in action.items() if k.endswith(".pos")}
         left_pos  = {k: v for k, v in action.items() if k.endswith(".pos") and k.startswith("arm_left_")}
         right_pos = {k: v for k, v in action.items() if k.endswith(".pos") and k.startswith("arm_right_")}
@@ -1064,8 +1212,34 @@ class LeKiwi(Robot):
             self.right_bus.sync_write("Goal_Position", {k.replace(".pos", ""): v for k, v in right_pos.items()})
         self.left_bus.sync_write("Goal_Velocity", base_wheel_goal_vel)
 
+        if self._diagnostics is not None:
+            now_mono = time.monotonic()
+            for key, value in left_pos.items():
+                self._record_diag_goal(key.replace(".pos", ""), value, "normalized", now_mono)
+            for key, value in right_pos.items():
+                self._record_diag_goal(key.replace(".pos", ""), value, "normalized", now_mono)
+            for wheel_name, value in base_wheel_goal_vel.items():
+                self._record_diag_goal(wheel_name, value, "wheel_vel", now_mono)
+            if "lift_axis.height_mm" in action:
+                self._record_diag_goal(
+                    "lift_axis", action["lift_axis.height_mm"], "height_mm", now_mono
+                )
+            elif "lift_axis.vel" in action:
+                self._record_diag_goal("lift_axis", action["lift_axis.vel"], "vel", now_mono)
+
         lift_sent = {k: v for k, v in action.items() if k.startswith("lift_axis.")}
+        if self._diagnostics is not None:
+            self._diag_send_action_ms = (time.perf_counter() - send_start) * 1e3
         return {**left_pos, **right_pos, **base_goal_vel, **lift_sent}
+
+    def _record_diag_goal(self, name: str, value, unit: str, now_mono: float) -> None:
+        try:
+            goal = float(value)
+        except (TypeError, ValueError):
+            return
+        self._diag_goal[name] = goal
+        self._diag_goal_t[name] = now_mono
+        self._diag_goal_unit[name] = unit
 
 
     def stop_base(self):
@@ -1089,8 +1263,15 @@ class LeKiwi(Robot):
         self,
         limit_ma,
         print_currents,
+        poll_interval_s: float | None = None,
     ):
-        """读取电流并执行过流保护。"""
+        """读取电流并执行过流保护。
+
+        阶段一诊断开启时额外记录每电机读数与时序；
+        保护判定本身不受影响。
+        """
+
+        read_start = time.perf_counter()
 
         left_current_counts = self.left_bus.sync_read(
             "Present_Current",
@@ -1105,6 +1286,9 @@ class LeKiwi(Robot):
                 list(self.right_bus.motors.keys()),
                 normalize=False,
             )
+
+        current_read_ms = (time.perf_counter() - read_start) * 1e3
+        self._diag_current_read_ms = current_read_ms
 
         currents_ma = {
             name: abs(count) * STS_CURRENT_MA_PER_COUNT
@@ -1204,6 +1388,15 @@ class LeKiwi(Robot):
                     "Host 重启前禁止再次运动"
                 )
 
+                if self._diagnostics is not None:
+                    self._diagnostics.record_event(
+                        "lift_fault_latched",
+                        motor_name=name,
+                        ma=current_ma,
+                        limit_ma=limit_ma,
+                        consecutive=self._overcurrent_count[name],
+                    )
+
                 self._lift_fault_latched = True
                 self._overcurrent_count[name] = 0
 
@@ -1235,6 +1428,24 @@ class LeKiwi(Robot):
                 "disconnecting!"
             )
 
+            if self._diagnostics is not None:
+                self._record_current_diagnostics(
+                    left_current_counts=left_current_counts,
+                    right_current_counts=right_current_counts,
+                    currents_ma=currents_ma,
+                    limit_ma=limit_ma,
+                    current_read_ms=current_read_ms,
+                    poll_interval_s=poll_interval_s,
+                    now_mono=now,
+                )
+                self._diagnostics.record_event(
+                    "overcurrent_trip",
+                    motor_name=name,
+                    ma=current_ma,
+                    limit_ma=limit_ma,
+                    consecutive=count,
+                )
+
             try:
                 self.stop_motion()
             except Exception:
@@ -1250,7 +1461,117 @@ class LeKiwi(Robot):
 
             sys.exit(1)
 
+        if self._diagnostics is not None:
+            self._record_current_diagnostics(
+                left_current_counts=left_current_counts,
+                right_current_counts=right_current_counts,
+                currents_ma=currents_ma,
+                limit_ma=limit_ma,
+                current_read_ms=current_read_ms,
+                poll_interval_s=poll_interval_s,
+                now_mono=now,
+            )
+
         return {name: round(current_ma, 1) for name, current_ma in currents_ma.items()}
+
+    def _record_current_diagnostics(
+        self,
+        *,
+        left_current_counts: dict[str, int],
+        right_current_counts: dict[str, int],
+        currents_ma: dict[str, float],
+        limit_ma: float,
+        current_read_ms: float,
+        poll_interval_s: float | None,
+        now_mono: float,
+    ) -> None:
+        poll_interval_ms = (
+            poll_interval_s * 1e3 if poll_interval_s is not None else None
+        )
+        buses = (
+            ("left", getattr(self, "left_bus", None), left_current_counts),
+            ("right", getattr(self, "right_bus", None), right_current_counts),
+        )
+
+        for bus_name, bus, counts in buses:
+            if bus is None or not counts:
+                continue
+
+            for motor_name, raw_count in counts.items():
+                current_ma = currents_ma.get(motor_name)
+                if current_ma is None:
+                    continue
+
+                motor = bus.motors.get(motor_name)
+                pos = None
+                pos_unit = None
+                pos_age_ms = None
+                pos_fresh = None
+                speed = None
+                speed_unit = None
+                raw_velocity = None
+
+                if motor_name == "lift_axis":
+                    pos = self._diag_lift_height_mm
+                    pos_unit = "height_mm"
+                    if self._diag_lift_height_t is not None:
+                        pos_age_ms = (now_mono - self._diag_lift_height_t) * 1e3
+                    pos_fresh = pos_age_ms is not None and pos_age_ms <= 1000.0
+                    speed = self._diag_lift_speed_mm_s
+                    speed_unit = "mm_s"
+                    raw_velocity = self._diag_lift_vel_raw
+                elif motor_name.startswith("arm_"):
+                    pos = self._diag_pos.get(motor_name)
+                    pos_unit = "normalized"
+                    pos_t = self._diag_pos_t.get(motor_name)
+                    if pos_t is not None:
+                        pos_age_ms = (now_mono - pos_t) * 1e3
+                    pos_fresh = (
+                        pos_age_ms is not None
+                        and pos_age_ms <= 1000.0
+                        and not self._arm_bus_degraded.get(bus_name, False)
+                    )
+                    speed = self._diag_speed.get(motor_name)
+                    speed_unit = "normalized_s"
+                else:
+                    raw_velocity = self._diag_base_vel_raw.get(motor_name)
+
+                goal = self._diag_goal.get(motor_name)
+                goal_unit = None
+                goal_age_ms = None
+                goal_error = None
+                if goal is not None:
+                    goal_unit = self._diag_goal_unit.get(motor_name)
+                    goal_t = self._diag_goal_t.get(motor_name)
+                    if goal_t is not None:
+                        goal_age_ms = (now_mono - goal_t) * 1e3
+                    if pos is not None and goal_unit == pos_unit:
+                        goal_error = goal - pos
+
+                self._diagnostics.record_current(
+                    bus=bus_name,
+                    motor_id=getattr(motor, "id", None),
+                    motor_name=motor_name,
+                    model=getattr(motor, "model", None),
+                    counts=int(raw_count),
+                    ma=float(current_ma),
+                    limit_ma=float(limit_ma),
+                    consecutive=int(self._overcurrent_count.get(motor_name, 0)),
+                    over_limit=bool(current_ma > limit_ma),
+                    current_read_ms=current_read_ms,
+                    poll_interval_ms=poll_interval_ms,
+                    pos=pos,
+                    pos_unit=pos_unit,
+                    pos_age_ms=pos_age_ms,
+                    pos_fresh=pos_fresh,
+                    goal=goal,
+                    goal_unit=goal_unit,
+                    goal_age_ms=goal_age_ms,
+                    goal_error=goal_error,
+                    speed=speed,
+                    speed_unit=speed_unit,
+                    raw_velocity=raw_velocity,
+                )
 
     @check_if_not_connected
     def disconnect(self):
@@ -1260,5 +1581,8 @@ class LeKiwi(Robot):
             self.right_bus.disconnect(self.config.disable_torque_on_disconnect)
         for cam in self.cameras.values():
             cam.disconnect()
+
+        if self._diagnostics is not None:
+            self._diagnostics.close()
 
         logger.info(f"{self} disconnected.")

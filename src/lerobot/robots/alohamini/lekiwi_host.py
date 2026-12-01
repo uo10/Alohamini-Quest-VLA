@@ -68,6 +68,33 @@ def main():
         action="store_true",
         help="Do not connect follower arms, only operate the base and lift. Use together with --no_leader on the teleoperate side.",
     )
+    parser.add_argument(
+        "--left-port",
+        type=str,
+        default=None,
+        help=(
+            "覆盖左总线串口（默认使用 LeKiwiConfig.left_port）。"
+            "推荐传 /dev/serial/by-id/... 路径，避免 USB 重新枚举后左右互换。"
+        ),
+    )
+    parser.add_argument(
+        "--right-port",
+        type=str,
+        default=None,
+        help=(
+            "覆盖右总线串口（默认使用 LeKiwiConfig.right_port）。"
+            "推荐传 /dev/serial/by-id/... 路径，避免 USB 重新枚举后左右互换。"
+        ),
+    )
+    parser.add_argument(
+        "--current-diag-path",
+        type=str,
+        default=None,
+        help=(
+            "阶段一诊断输出（JSONL）：逐电机电流、位置/目标关联与反馈时序。"
+            "默认关闭；只读记录，不改变保护判定。"
+        ),
+    )
     args = parser.parse_args()
 
     logging.info("Configuring LeKiwi")
@@ -75,6 +102,11 @@ def main():
     robot_config.id = "AlohaMiniRobot"
     robot_config.robot_model = args.robot_model
     robot_config.no_follower = args.no_follower
+    if args.left_port:
+        robot_config.left_port = args.left_port
+    if args.right_port:
+        robot_config.right_port = args.right_port
+    robot_config.current_diagnostics_path = args.current_diag_path
     if args.no_follower:
         logging.info("no_follower mode: follower arms will not connect, only base and lift operate.")
     robot = LeKiwi(robot_config)
@@ -98,18 +130,22 @@ def main():
 
         while duration < host.connection_time_s:
             loop_start_time = time.time()
+            loop_start_perf = time.perf_counter()
+            command_received = False
             try:
                 msg = host.zmq_cmd_socket.recv_string(zmq.NOBLOCK)
                 data = dict(json.loads(msg))
-                #print(f"Received action: {data}")   # debug 
+                #print(f"Received action: {data}")   # debug
                 _action_sent = robot.send_action(data)
-                
+                command_received = True
+
                 last_cmd_time = time.time()
                 watchdog_active = False
             except zmq.Again:
                 pass
             except Exception as e:
                 logging.exception("Message fetching failed: %s", e)
+            t_after_cmd = time.perf_counter()
 
             now = time.time()
             if (now - last_cmd_time > host.watchdog_timeout_ms / 1000) and not watchdog_active:
@@ -119,8 +155,9 @@ def main():
                 watchdog_active = True
                 robot.stop_motion()
 
-            
+
             last_observation = robot.get_observation()
+            t_after_obs = time.perf_counter()
 
             # Encode ndarrays to base64 strings
             for cam_key, _ in robot.cameras.items():
@@ -131,17 +168,33 @@ def main():
                     last_observation[cam_key] = base64.b64encode(buffer).decode("utf-8")
                 else:
                     last_observation[cam_key] = ""
+            t_after_encode = time.perf_counter()
 
             # Send the observation to the remote agent
             try:
                 host.zmq_observation_socket.send_string(json.dumps(last_observation), flags=zmq.NOBLOCK)
             except zmq.Again:
                 logging.info("Dropping observation, no client connected")
+            t_after_publish = time.perf_counter()
 
             # Ensure a short sleep to avoid overloading the CPU.
             elapsed = time.time() - loop_start_time
 
             time.sleep(max(1 / host.max_loop_freq_hz - elapsed, 0))
+
+            if robot.diagnostics is not None:
+                robot.diagnostics.record_loop(
+                    loop_kind="host",
+                    loop_ms=(time.perf_counter() - loop_start_perf) * 1e3,
+                    command_received=command_received,
+                    watchdog_active=watchdog_active,
+                    cmd_and_send_ms=(t_after_cmd - loop_start_perf) * 1e3,
+                    observation_ms=(t_after_obs - t_after_cmd) * 1e3,
+                    encode_ms=(t_after_encode - t_after_obs) * 1e3,
+                    publish_ms=(t_after_publish - t_after_encode) * 1e3,
+                    loop_tail_ms=(time.perf_counter() - t_after_publish) * 1e3,
+                )
+
             duration = time.perf_counter() - start
         print("Cycle time reached.")
 
@@ -149,7 +202,10 @@ def main():
         print("Keyboard interrupt received. Exiting...")
     finally:
         print("Shutting down AlohaMini Host.")
-        robot.disconnect()
+        # 过流保护路径会先自行 disconnect 再 sys.exit，
+        # 这里避免二次 disconnect 抛 DeviceNotConnectedError。
+        if robot.is_connected:
+            robot.disconnect()
         host.disconnect()
 
     logging.info("Finished AlohaMini cleanly")
