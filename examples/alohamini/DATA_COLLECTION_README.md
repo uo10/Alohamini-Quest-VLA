@@ -42,6 +42,8 @@ LeRobot Dataset 格式的 Parquet 数据。
 
 达到边界、出现异响、明显卡顿或异常发热时，立即松开手柄使能键。
 
+串口占用、USB 掉线取证和舵机保护寄存器的只读读回，见 `docs/project/现场排障手册.md`。
+
 软件急停命令：
 
 touch /tmp/alohamini_estop
