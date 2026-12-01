@@ -95,6 +95,14 @@ def main():
             "默认关闭；只读记录，不改变保护判定。"
         ),
     )
+    parser.add_argument(
+        "--no-lift",
+        action="store_true",
+        help=(
+            "禁用升降轴：跳过归零，保持扭矩关闭并忽略升降指令。"
+            "用于升降保持策略尚未验证时测试双臂/底盘。"
+        ),
+    )
     args = parser.parse_args()
 
     logging.info("Configuring LeKiwi")
@@ -107,8 +115,11 @@ def main():
     if args.right_port:
         robot_config.right_port = args.right_port
     robot_config.current_diagnostics_path = args.current_diag_path
+    robot_config.lift_enabled = not args.no_lift
     if args.no_follower:
         logging.info("no_follower mode: follower arms will not connect, only base and lift operate.")
+    if args.no_lift:
+        logging.info("Lift disabled: homing skipped, torque stays off, lift commands ignored.")
     robot = LeKiwi(robot_config)
 
 

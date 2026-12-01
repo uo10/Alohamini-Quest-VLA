@@ -215,7 +215,11 @@ class LeKiwi(Robot):
 
 
         self.lift = LiftAxis(
-            LiftAxisConfig(lead_mm_per_rev=specs["lead_mm_per_rev"], motor_model=lm),
+            LiftAxisConfig(
+                lead_mm_per_rev=specs["lead_mm_per_rev"],
+                motor_model=lm,
+                enabled=config.lift_enabled,
+            ),
             bus_left=self.left_bus,
             bus_right=self.right_bus,
         )
@@ -361,10 +365,14 @@ class LeKiwi(Robot):
 
         logger.info(f"{self} connected.")
 
-        self.lift.home()
-        print("Lift axis homed to 0mm.")
-
-        
+        if self.lift.enabled:
+            self.lift.home()
+            print("Lift axis homed to 0mm.")
+        else:
+            print(
+                "[lift_axis] disabled: skipping homing; torque stays off "
+                "and lift commands are ignored"
+            )
 
     @property
     def is_calibrated(self) -> bool:

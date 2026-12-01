@@ -423,3 +423,25 @@ def test_current_diagnostics_write_failure_is_contained(tmp_path, capsys):
 
     captured = capsys.readouterr()
     assert "诊断输出已停用" in captured.out
+
+
+def test_lift_disabled_reports_zero_height_and_ignores_commands(tmp_path, monkeypatch):
+    monkeypatch.setattr(lekiwi_module, "FeetechMotorsBus", FakeBus)
+    config = LeKiwiConfig(
+        id="test",
+        calibration_dir=tmp_path,
+        robot_model="alohamini2",
+        cameras={},
+        lift_enabled=False,
+    )
+    robot = LeKiwi(config)
+
+    assert robot.lift.enabled is False
+
+    obs = {}
+    robot.lift.contribute_observation(obs)
+    assert obs["lift_axis.height_mm"] == 0.0
+    assert obs["lift_axis.vel"] == 0
+
+    robot.lift.apply_action({"lift_axis.height_mm": 100.0, "lift_axis.vel": 50})
+    assert robot.left_bus.write_calls == []

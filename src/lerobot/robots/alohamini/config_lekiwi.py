@@ -96,6 +96,11 @@ class LeKiwiConfig(RobotConfig):
     # Use together with --no_leader on the teleoperate side for base-only teleoperation.
     no_follower: bool = False
 
+    # When False, skip lift homing and lift commands. Torque stays off and the
+    # lift rests on its bottom stop. Use while the lift holding strategy is
+    # being validated.
+    lift_enabled: bool = True
+
 
 
 
