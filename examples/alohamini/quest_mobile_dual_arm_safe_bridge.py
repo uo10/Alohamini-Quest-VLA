@@ -64,6 +64,14 @@ from quest_session_recorder import QuestSessionRecorder
 Vec3 = Tuple[float, float, float]
 AXES = ("roll", "pitch", "yaw")
 
+# 现场实测的机械止点（归一化关节位置）。目标越过这些点会持续堵转，
+# 触发 Host 的 2000 mA 过流保护。约束只作用于下发目标，启动时允许
+# 实际位置暂时停在止点上。
+# 2026-11-29 实测：左腕 flex 止点在 44.9~45.4，留约 2 个单位（约 3°）余量。
+MECHANICAL_LIMITS: Dict[str, Tuple[Optional[float], Optional[float]]] = {
+    "left_wrist_flex": (47.0, None),
+}
+
 
 @dataclass(frozen=True)
 class SideConfig:
@@ -756,16 +764,38 @@ def make_joint(observation: Optional[Dict[str, Any]], name: str, key: str,
 
         current = float(observation[key])
 
-    lower, upper = absolute_limits[name]
+    abs_lower, abs_upper = absolute_limits[name]
+    lower, upper = abs_lower, abs_upper
+
+    mechanical = MECHANICAL_LIMITS.get(name)
+    if mechanical is not None:
+        mech_lower, mech_upper = mechanical
+        if mech_lower is not None:
+            lower = max(lower, mech_lower)
+        if mech_upper is not None:
+            upper = min(upper, mech_upper)
+        if lower >= upper:
+            raise RuntimeError(
+                f"{name} 的机械限位与绝对边界冲突："
+                f"mechanical=[{lower:.3f}, {upper:.3f}]"
+            )
 
     # 容忍标定换算产生的微小浮点误差。
     tolerance = 0.5
 
-    if current < lower - tolerance or current > upper + tolerance:
+    # 用绝对边界检查实际位置；机械限位只约束目标，
+    # 这样启动时关节停在止点上也不会拒绝启动。
+    if current < abs_lower - tolerance or current > abs_upper + tolerance:
         raise RuntimeError(
             f"{name} 当前实际位置明显超出 LeKiwi 最大边界："
             f"key={key}, current={current:.6f}, "
-            f"range=[{lower:.3f}, {upper:.3f}]"
+            f"range=[{abs_lower:.3f}, {abs_upper:.3f}]"
+        )
+
+    if mechanical is not None and not (lower <= current <= upper):
+        print(
+            f"[MECH_LIMIT] {name}: 实际位置 {current:.3f} 超出机械范围 "
+            f"[{lower:.3f}, {upper:.3f}]，目标将收进该范围"
         )
 
     # 仅处理不超过 0.5 的浮点误差，不会产生明显动作。
