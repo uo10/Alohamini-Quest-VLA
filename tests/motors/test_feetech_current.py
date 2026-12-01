@@ -38,3 +38,42 @@ def test_sts_present_current_decodes_direction(model: str, monkeypatch: pytest.M
 
     assert bus.read("Present_Current", "reverse", normalize=False) == -10
     assert bus.sync_read("Present_Current", normalize=False) == {"reverse": -10, "forward": 10, "zero": 0}
+
+
+@pytest.mark.parametrize(
+    ("raw_counts", "expected"),
+    [
+        (0x800A, -10),
+        (0x000A, 10),
+        (0x8000, 0),
+        (0x7FFF, 32767),
+        (0xFFFF, -32767),
+    ],
+)
+def test_sts_present_current_sign_magnitude_boundaries(
+    raw_counts: int, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("scservo_sdk")
+    bus = FeetechMotorsBus(
+        port="unused",
+        motors={"only": Motor(1, "sts3215", MotorNormMode.DEGREES)},
+    )
+    monkeypatch.setattr(bus, "port_handler", SimpleNamespace(is_open=True))
+    monkeypatch.setattr(bus, "_read", Mock(return_value=(raw_counts, 0, 0)))
+
+    assert bus.read("Present_Current", "only", normalize=False) == expected
+
+
+def test_sts_present_current_decodes_mixed_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("scservo_sdk")
+    bus = FeetechMotorsBus(
+        port="unused",
+        motors={
+            "light": Motor(1, "sts3215", MotorNormMode.DEGREES),
+            "heavy": Motor(2, "sts3095", MotorNormMode.DEGREES),
+        },
+    )
+    monkeypatch.setattr(bus, "port_handler", SimpleNamespace(is_open=True))
+    monkeypatch.setattr(bus, "_sync_read", Mock(return_value=({1: 0x800A, 2: 0x000A}, 0)))
+
+    assert bus.sync_read("Present_Current", normalize=False) == {"light": -10, "heavy": 10}
