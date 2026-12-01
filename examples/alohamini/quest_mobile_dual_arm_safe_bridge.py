@@ -70,6 +70,10 @@ AXES = ("roll", "pitch", "yaw")
 # 2026-11-29 实测：左腕 flex 止点在 44.9~45.4，留约 2 个单位（约 3°）余量。
 MECHANICAL_LIMITS: Dict[str, Tuple[Optional[float], Optional[float]]] = {
     "left_wrist_flex": (47.0, None),
+    # 2026-11-29 field6 实测：右腕 yaw 在 -48.083 顶住，速度 0、
+    # 电流 1196→2606 mA。现场尚未确认是关节止点还是腕部/本体碰撞，
+    # -46 为临时兜底值；若确认撞本体，单关节限位不够，仍需阶段二判定。
+    "right_wrist_yaw": (-46.0, None),
 }
 
 

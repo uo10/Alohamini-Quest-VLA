@@ -28,12 +28,26 @@ from quest_mobile_dual_arm_safe_bridge import MECHANICAL_LIMITS, make_joint  # n
 LEFT_WRIST_FLEX_KEY = "arm_left_wrist_flex.pos"
 LEFT_WRIST_FLEX_MIN = 47.0
 
+RIGHT_WRIST_YAW_KEY = "arm_right_wrist_yaw.pos"
+RIGHT_WRIST_YAW_MIN = -46.0
+
 
 def _left_wrist_flex(current: float):
     return make_joint(
         {LEFT_WRIST_FLEX_KEY: current},
         "left_wrist_flex",
         LEFT_WRIST_FLEX_KEY,
+        0.0,
+        1.5,
+        4.0,
+    )
+
+
+def _right_wrist_yaw(current: float):
+    return make_joint(
+        {RIGHT_WRIST_YAW_KEY: current},
+        "right_wrist_yaw",
+        RIGHT_WRIST_YAW_KEY,
         0.0,
         1.5,
         4.0,
@@ -65,6 +79,33 @@ def test_normal_range_above_stop_is_unchanged():
 
     assert joint.target == pytest.approx(60.0)
     assert joint.min_value == pytest.approx(LEFT_WRIST_FLEX_MIN)
+
+
+def test_right_yaw_limit_is_configured():
+    assert MECHANICAL_LIMITS["right_wrist_yaw"][0] == pytest.approx(RIGHT_WRIST_YAW_MIN)
+
+
+def test_right_yaw_target_is_clamped_at_observed_stop():
+    joint = _right_wrist_yaw(-48.083)
+
+    assert joint.target == pytest.approx(RIGHT_WRIST_YAW_MIN)
+    assert joint.min_value == pytest.approx(RIGHT_WRIST_YAW_MIN)
+
+
+def test_right_yaw_cannot_be_pushed_below_stop():
+    joint = _right_wrist_yaw(-48.083)
+
+    for _ in range(50):
+        joint.apply_delta(-10.0)
+
+    assert joint.target >= RIGHT_WRIST_YAW_MIN
+
+
+def test_right_yaw_normal_range_is_unchanged():
+    joint = _right_wrist_yaw(-20.0)
+
+    assert joint.target == pytest.approx(-20.0)
+    assert joint.min_value == pytest.approx(RIGHT_WRIST_YAW_MIN)
 
 
 def test_other_joints_keep_absolute_limits():
