@@ -113,7 +113,14 @@ def main():
 
 
     logging.info("Connecting AlohaMini")
-    robot.connect()
+    try:
+        robot.connect()
+    except Exception:
+        logging.exception(
+            "AlohaMini connect failed; stopping here. "
+            "The lift is left stopped at velocity 0 (torque may remain enabled)."
+        )
+        raise
 
     logging.info("Starting HostAgent")
     host_config = LeKiwiHostConfig()
