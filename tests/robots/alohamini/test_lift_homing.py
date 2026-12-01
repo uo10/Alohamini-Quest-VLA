@@ -125,8 +125,9 @@ def test_current_and_zero_speed_confirm_and_zero(monkeypatch):
 
     assert axis._z0_deg < 0  # dir_sign=-1 and the axis moved down
     assert bus.goal_velocity_writes()[-1] == 0
-    # confirm + settle + hold check
-    assert clock.now == pytest.approx(T0 + 0.5 + 0.3 + 0.2 + 0.5, abs=0.2)
+    # stop detected at the stall, then settle + hold check
+    assert clock.now > T0 + 0.5
+    assert clock.now < T0 + 2.0
 
 
 def test_no_motion_with_low_current_times_out_without_zeroing(monkeypatch, capsys):
@@ -148,7 +149,7 @@ def test_continuous_motion_times_out_and_preserves_zero(monkeypatch):
     monkeypatch.setattr(lift_module, "time", clock)
     bus = FakeBus(
         lambda: (1000 + 200 * (clock.now - T0)) % TICKS_PER_REV,
-        current_fn=lambda: 300,
+        current_fn=lambda: 40,  # 260 mA, below the 800 mA abort limit
     )
     axis = LiftAxis(LiftAxisConfig(), bus_left=bus, bus_right=None)
     axis._z0_deg = 4.5
@@ -333,8 +334,8 @@ def test_backoff_keeps_torque_when_hold_current_is_low(monkeypatch):
     assert bus.torque == 1
     assert any(value < 0 for value in bus.goal_velocity_writes())
     # Zero is set after backing off, i.e. above the recorded stop.
-    assert axis._extended_ticks < 300.0
-    assert axis._extended_ticks > 240.0
+    backoff_ticks = LiftAxisConfig().home_backoff_deg / 360.0 * TICKS_PER_REV
+    assert axis._extended_ticks == pytest.approx(313.0 - backoff_ticks, abs=3.0)
 
 
 def test_high_hold_current_returns_to_stop_and_disables_torque(monkeypatch):

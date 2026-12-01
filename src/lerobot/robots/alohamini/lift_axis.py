@@ -32,8 +32,9 @@ class LiftAxisConfig:
     # Homing (drive downward to the hard stop, then zero above it)
     home_down_speed: int = 250      # Downward target velocity in velocity mode
     home_stall_current_ma: int = 150  # Sustained current that indicates the hard stop
+    home_abort_current_ma: int = 800  # Stop homing immediately at this current
     home_stall_speed_ticks_s: float = 40.0  # At or below this speed counts as stopped
-    home_stall_hold_s: float = 0.3   # Sustained time before confirming the stop
+    home_stall_hold_s: float = 0.1   # Sustained time before confirming the stop
     home_motion_grace_s: float = 0.3  # Ignore stall checks during acceleration
     home_no_current_hold_s: float = 1.0  # Speed-only confirmation window (use_current=False)
     home_timeout_s: float = 90.0     # Max descent time before failing
@@ -43,7 +44,7 @@ class LiftAxisConfig:
     # The lift is backdrivable (it slides down when torque is off), so pressing
     # into the bottom stop draws a large holding current. Back off, verify the
     # holding current, and fail safe by returning to the stop and disabling torque.
-    home_backoff_deg: float = 5.0
+    home_backoff_deg: float = 10.0
     home_backoff_speed: int = 100
     home_backoff_grace_s: float = 0.2
     home_backoff_max_current_ma: int = 1500
@@ -309,6 +310,17 @@ class LiftAxis:
                 if elapsed < self.cfg.home_motion_grace_s:
                     stall_since = None
                 else:
+                    if (
+                        cur_ma is not None
+                        and cur_ma >= self.cfg.home_abort_current_ma
+                    ):
+                        print(
+                            "[lift_axis.home] current limit reached "
+                            f"({cur_ma:.0f} mA); stopping before the stop is pressed"
+                        )
+                        confirmed = True
+                        break
+
                     enough_current = (
                         cur_ma is not None
                         and cur_ma >= self.cfg.home_stall_current_ma
