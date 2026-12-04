@@ -445,3 +445,96 @@ def test_lift_disabled_reports_zero_height_and_ignores_commands(tmp_path, monkey
 
     robot.lift.apply_action({"lift_axis.height_mm": 100.0, "lift_axis.vel": 50})
     assert robot.left_bus.write_calls == []
+
+
+# ---------------------------------------------------------------------------
+# 相机掉帧/重枚举容错
+# ---------------------------------------------------------------------------
+
+import numpy as np  # noqa: E402
+
+from lerobot.robots.alohamini.lekiwi import CameraUnavailableError  # noqa: E402
+
+
+class FakeCamera:
+    """最小相机替身：可注入若干次读超时，记录重连调用。"""
+
+    def __init__(self, frame):
+        self.frame = frame
+        self.fail_reads = 0
+        self.is_connected = True
+        self.connect_calls = 0
+        self.disconnect_calls = 0
+
+    def async_read(self, timeout_ms=200):
+        if self.fail_reads > 0:
+            self.fail_reads -= 1
+            raise TimeoutError("fake camera timeout")
+        return self.frame
+
+    def connect(self, warmup=True):
+        self.connect_calls += 1
+        self.is_connected = True
+
+    def disconnect(self):
+        self.disconnect_calls += 1
+        self.is_connected = False
+
+
+def test_camera_transient_timeout_reuses_last_frame_and_reconnects(robot):
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    cam = FakeCamera(frame)
+    robot.cameras = {"wrist_right": cam}
+
+    first = robot.get_observation()
+    assert first["wrist_right"] is frame
+
+    cam.fail_reads = 1
+    second = robot.get_observation()
+    assert second["wrist_right"] is frame
+    assert cam.disconnect_calls == 1
+    assert cam.connect_calls == 1
+
+    third = robot.get_observation()
+    assert third["wrist_right"] is frame
+
+
+def test_camera_failure_before_first_frame_still_raises(robot):
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    cam = FakeCamera(frame)
+    cam.fail_reads = 1
+    robot.cameras = {"wrist_right": cam}
+
+    with pytest.raises(TimeoutError):
+        robot.get_observation()
+
+
+def test_camera_sustained_timeout_stops_and_raises(robot, monkeypatch):
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    cam = FakeCamera(frame)
+    robot.cameras = {"wrist_right": cam}
+    robot.get_observation()
+
+    robot._camera_max_stale_s = 0.0
+    cam.fail_reads = 1
+    stopped: list[str] = []
+    monkeypatch.setattr(robot, "stop_base", lambda: stopped.append("base"))
+
+    with pytest.raises(CameraUnavailableError):
+        robot.get_observation()
+    assert stopped == ["base"]
+
+
+def test_disconnect_continues_after_one_bus_fails(robot, monkeypatch):
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    cam = FakeCamera(frame)
+    robot.cameras = {"wrist_right": cam}
+
+    def broken_disconnect(*args, **kwargs):
+        raise ConnectionError("left bus lost")
+
+    monkeypatch.setattr(robot.left_bus, "disconnect", broken_disconnect)
+    robot.disconnect()
+
+    assert robot.right_bus.disconnect_count == 1
+    assert cam.disconnect_calls == 1

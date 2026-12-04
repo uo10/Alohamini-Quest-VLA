@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import inspect
 import logging
 import os
@@ -41,6 +42,11 @@ from .config_lekiwi import LeKiwiConfig
 from .current_diagnostics import CurrentDiagnostics
 
 logger = logging.getLogger(__name__)
+
+
+class CameraUnavailableError(RuntimeError):
+    """Raised when a camera has no valid frame for longer than the recovery window."""
+
 
 from .lift_axis import LiftAxis, LiftAxisConfig
 
@@ -213,6 +219,15 @@ class LeKiwi(Robot):
 
         self.cameras = make_cameras_from_configs(config.cameras)
 
+        # 相机短暂掉帧/USB 重枚举时沿用最后一帧并尝试重连；
+        # 超过这个时间仍无画面则停机并抛出 CameraUnavailableError。
+        self._camera_max_stale_s = 3.0
+        self._camera_reconnect_interval_s = 0.5
+        self._camera_last_frame: dict[str, Any] = {}
+        self._camera_outage_since: dict[str, float] = {}
+        self._camera_last_reconnect_t: dict[str, float] = {}
+        self._camera_last_warn_t: dict[str, float] = {}
+
 
         self.lift = LiftAxis(
             LiftAxisConfig(
@@ -339,7 +354,13 @@ class LeKiwi(Robot):
 
     @property
     def is_connected(self) -> bool:
-        cams_ok = all(cam.is_connected for cam in self.cameras.values())
+        # 相机短暂掉线期间由 get_observation 内部重连，不能因此让整个
+        # 机器人被判为未连接（否则 @check_if_not_connected 会先于重连逻辑
+        # 抛出 DeviceNotConnectedError）。
+        cams_ok = all(
+            cam.is_connected or cam_key in self._camera_outage_since
+            for cam_key, cam in self.cameras.items()
+        )
         return self.left_bus.is_connected and (self.right_bus.is_connected if self.right_bus else True) and cams_ok
 
 
@@ -910,6 +931,94 @@ class LeKiwi(Robot):
             raise
 
 
+    def _read_camera_with_recovery(self, cam_key: str, cam: Any) -> Any:
+        """Read one camera and tolerate short USB dropouts.
+
+        - Normal path: return a fresh frame and record recovery if there was an outage.
+        - On failure: reuse the last good frame, try to reopen the camera at most once
+          per ``_camera_reconnect_interval_s``, and raise ``CameraUnavailableError``
+          once the outage exceeds ``_camera_max_stale_s``.
+        - A failure before any frame has ever arrived is re-raised immediately.
+        """
+        now = time.monotonic()
+        try:
+            frame = cam.async_read()
+        except Exception as exc:
+            last_frame = self._camera_last_frame.get(cam_key)
+            if last_frame is None:
+                raise
+
+            outage_start = self._camera_outage_since.setdefault(cam_key, now)
+            stale_s = now - outage_start
+
+            if now - self._camera_last_warn_t.get(cam_key, 0.0) >= 1.0:
+                self._camera_last_warn_t[cam_key] = now
+                print(
+                    f"[CAMERA][STALE] {cam_key}: {type(exc).__name__}"
+                    f"（stale {stale_s:.1f}s）；沿用上一帧并尝试重连"
+                )
+                if self._diagnostics is not None:
+                    self._diagnostics.record_event(
+                        "camera_read_failed",
+                        camera=cam_key,
+                        error=f"{type(exc).__name__}: {exc}",
+                        stale_s=stale_s,
+                    )
+
+            if stale_s >= self._camera_max_stale_s:
+                print(
+                    f"[CAMERA][LOST] {cam_key} 连续 {stale_s:.1f}s 无有效画面"
+                    f"（{type(exc).__name__}）；停止底盘和升降"
+                )
+                if self._diagnostics is not None:
+                    self._diagnostics.record_event(
+                        "camera_lost", camera=cam_key, stale_s=stale_s
+                    )
+                with contextlib.suppress(Exception):
+                    self.stop_base()
+                with contextlib.suppress(Exception):
+                    self.lift.stop()
+                raise CameraUnavailableError(
+                    f"相机 {cam_key} 超过 {self._camera_max_stale_s:.1f}s 无有效画面"
+                ) from exc
+
+            if (
+                now - self._camera_last_reconnect_t.get(cam_key, 0.0)
+                >= self._camera_reconnect_interval_s
+            ):
+                self._camera_last_reconnect_t[cam_key] = now
+                try:
+                    if cam.is_connected:
+                        cam.disconnect()
+                except Exception as disconnect_exc:
+                    logger.warning(
+                        "[CAMERA][RECOVER] %s disconnect failed: %s",
+                        cam_key,
+                        disconnect_exc,
+                    )
+                try:
+                    cam.connect(warmup=False)
+                    print(f"[CAMERA][RECOVER] {cam_key} 已重新打开")
+                except Exception as connect_exc:
+                    logger.warning(
+                        "[CAMERA][RECOVER] %s reconnect failed: %s",
+                        cam_key,
+                        connect_exc,
+                    )
+
+            return last_frame
+
+        outage_start = self._camera_outage_since.pop(cam_key, None)
+        self._camera_last_frame[cam_key] = frame
+        if outage_start is not None:
+            outage_s = now - outage_start
+            print(f"[CAMERA][RECOVERED] {cam_key} 恢复，中断 {outage_s:.1f}s")
+            if self._diagnostics is not None:
+                self._diagnostics.record_event(
+                    "camera_recovered", camera=cam_key, outage_s=outage_s
+                )
+        return frame
+
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
         # Read actuators position for arm and vel for base
@@ -1058,7 +1167,7 @@ class LeKiwi(Robot):
         camera_ms: dict[str, float] = {}
         for cam_key, cam in self.cameras.items():
             start = time.perf_counter()
-            obs_dict[cam_key] = cam.async_read()
+            obs_dict[cam_key] = self._read_camera_with_recovery(cam_key, cam)
             dt_ms = (time.perf_counter() - start) * 1e3
             camera_ms[cam_key] = dt_ms
             logger.debug(f"{self} read {cam_key}: {dt_ms:.1f}ms")
@@ -1581,14 +1690,32 @@ class LeKiwi(Robot):
                     raw_velocity=raw_velocity,
                 )
 
-    @check_if_not_connected
     def disconnect(self):
-        self.stop_motion()
-        self.left_bus.disconnect(self.config.disable_torque_on_disconnect)
-        if self.right_bus:
-            self.right_bus.disconnect(self.config.disable_torque_on_disconnect)
-        for cam in self.cameras.values():
-            cam.disconnect()
+        # 任一总线或相机失败都不能阻止其余资源释放：
+        # 否则一条已经失联的总线会掩盖原始错误，并让进程带着未关闭
+        # 的线程/端口退出（表现为 terminate called without an active exception）。
+        try:
+            self.stop_motion()
+        except Exception as exc:
+            logger.warning("Failed to stop motion on disconnect: %s", exc)
+
+        for label, bus in (("left", self.left_bus), ("right", self.right_bus)):
+            if bus is None:
+                continue
+            try:
+                bus.disconnect(self.config.disable_torque_on_disconnect)
+            except Exception as exc:
+                logger.warning("Failed to disconnect %s bus: %s", label, exc)
+                port_handler = getattr(bus, "port_handler", None)
+                if port_handler is not None:
+                    with contextlib.suppress(Exception):
+                        port_handler.closePort()
+
+        for cam_key, cam in self.cameras.items():
+            try:
+                cam.disconnect()
+            except Exception as exc:
+                logger.warning("Failed to disconnect camera %s: %s", cam_key, exc)
 
         if self._diagnostics is not None:
             self._diagnostics.close()

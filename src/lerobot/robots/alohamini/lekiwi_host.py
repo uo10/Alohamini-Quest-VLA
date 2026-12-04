@@ -25,7 +25,7 @@ import cv2
 import zmq
 
 from .config_lekiwi import LeKiwiConfig, LeKiwiHostConfig
-from .lekiwi import LeKiwi
+from .lekiwi import CameraUnavailableError, LeKiwi
 
 
 class LeKiwiHost:
@@ -174,7 +174,13 @@ def main():
                 robot.stop_motion()
 
 
-            last_observation = robot.get_observation()
+            try:
+                last_observation = robot.get_observation()
+            except CameraUnavailableError as exc:
+                # 相机持续无画面：lekiwi 已尝试停底盘/升降，这里干净退出，
+                # 不再以 traceback 方式终止，避免掩盖原始故障。
+                logging.error("Camera unavailable; stopping host: %s", exc)
+                break
             t_after_obs = time.perf_counter()
 
             # Encode ndarrays to base64 strings
@@ -220,11 +226,17 @@ def main():
         print("Keyboard interrupt received. Exiting...")
     finally:
         print("Shutting down AlohaMini Host.")
-        # 过流保护路径会先自行 disconnect 再 sys.exit，
-        # 这里避免二次 disconnect 抛 DeviceNotConnectedError。
-        if robot.is_connected:
+        # 始终尝试释放资源。不能只依赖 robot.is_connected：
+        # 相机掉线时该属性为 False，但串口总线仍可能开着、扭矩仍使能。
+        # disconnect 内部已对单条总线/相机失败做了容错。
+        try:
             robot.disconnect()
-        host.disconnect()
+        except Exception:
+            logging.exception("AlohaMini disconnect failed")
+        try:
+            host.disconnect()
+        except Exception:
+            logging.exception("Host disconnect failed")
 
     logging.info("Finished AlohaMini cleanly")
 

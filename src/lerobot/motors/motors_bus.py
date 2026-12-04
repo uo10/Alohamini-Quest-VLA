@@ -540,12 +540,15 @@ class SerialMotorsBus(MotorsBusBase):
                 after disconnect.
         """
 
-        if disable_torque:
-            self.port_handler.clearPort()
-            self.port_handler.is_using = False
-            self.disable_torque(num_retry=5)
-
-        self.port_handler.closePort()
+        try:
+            if disable_torque:
+                self.port_handler.clearPort()
+                self.port_handler.is_using = False
+                self.disable_torque(num_retry=5)
+        finally:
+            # 即使 disable_torque 失败（例如总线已失联），也必须释放串口，
+            # 否则端口会一直占用，并让退出路径抛出次生异常。
+            self.port_handler.closePort()
         logger.debug(f"{self.__class__.__name__} disconnected.")
 
     @classmethod
