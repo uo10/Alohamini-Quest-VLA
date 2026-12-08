@@ -348,11 +348,28 @@ sudo tcpdump -ni any udp port 5005
 
 6.1 终端一：启动 AlohaMini Host
 
-cd /nvme/lerobot_alohamini
+cd /nvme/lerobot_alohamini_current_protection
 conda activate lerobot_alohamini
+export PYTHONPATH=/nvme/lerobot_alohamini_current_protection/src
+export ALOHAMINI_CAMERA_CONFIG=/nvme/lerobot_alohamini/config/alohamini_cameras.json
+
+python -c "import lerobot; print(lerobot.__file__)"
 
 python -u -m lerobot.robots.alohamini.lekiwi_host \
-  --robot_model alohamini2
+  --robot_model alohamini2 \
+  --left-port  /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B14113967-if00 \
+  --right-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B14033178-if00 \
+  --current-diag-path /nvme/alohamini_data/diag/$(date +%F)_field1.jsonl \
+  2>&1 | tee /tmp/host_$(date +%F)_field1.log
+
+必须使用 by-id 串口路径，不要用 /dev/ttyACM*：重新插拔后编号会变。
+
+左总线 = 5B14113967（ID 1–11，含底盘和升降）；右总线 = 5B14033178（ID 1–7）。
+
+同一天多次运行请把命令里的 field1 改成 field2（或更后面的编号），避免覆盖诊断日志。
+
+运行前确认 `python -c "import lerobot; print(lerobot.__file__)"` 指向协同工作树，
+否则跑的是原目录的旧代码。
 
 出现校准提示时，直接按 Enter 使用已有校准文件。
 
@@ -360,14 +377,18 @@ Host 正常启动后保持该终端运行，不要关闭。
 
 6.2 终端二：启动 Quest Bridge、实时视频和数据记录
 
-cd /nvme/lerobot_alohamini
+cd /nvme/lerobot_alohamini_current_protection
 conda activate lerobot_alohamini
+export PYTHONPATH=/nvme/lerobot_alohamini_current_protection/src
+export ALOHAMINI_CAMERA_CONFIG=/nvme/lerobot_alohamini/config/alohamini_cameras.json
 
 sudo fuser -k 5005/udp 2>/dev/null || true
 rm -f /tmp/alohamini_estop
 sleep 2
 
 python -u examples/alohamini/quest_mobile_dual_arm_safe_bridge.py
+
+调试阶段先加 --no-record，确认五路相机稳定后再录正式数据。
 
 正常启动后应看到类似：
 
@@ -673,16 +694,24 @@ quest_raw.jsonl 非空
 
 Host：
 
-cd /nvme/lerobot_alohamini
+cd /nvme/lerobot_alohamini_current_protection
 conda activate lerobot_alohamini
+export PYTHONPATH=/nvme/lerobot_alohamini_current_protection/src
+export ALOHAMINI_CAMERA_CONFIG=/nvme/lerobot_alohamini/config/alohamini_cameras.json
 
 python -u -m lerobot.robots.alohamini.lekiwi_host \
-  --robot_model alohamini2
+  --robot_model alohamini2 \
+  --left-port  /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B14113967-if00 \
+  --right-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B14033178-if00 \
+  --current-diag-path /nvme/alohamini_data/diag/$(date +%F)_field1.jsonl \
+  2>&1 | tee /tmp/host_$(date +%F)_field1.log
 
 Bridge：
 
-cd /nvme/lerobot_alohamini
+cd /nvme/lerobot_alohamini_current_protection
 conda activate lerobot_alohamini
+export PYTHONPATH=/nvme/lerobot_alohamini_current_protection/src
+export ALOHAMINI_CAMERA_CONFIG=/nvme/lerobot_alohamini/config/alohamini_cameras.json
 
 sudo fuser -k 5005/udp 2>/dev/null || true
 rm -f /tmp/alohamini_estop
