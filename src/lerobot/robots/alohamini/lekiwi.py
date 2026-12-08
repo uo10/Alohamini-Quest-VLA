@@ -383,6 +383,7 @@ class LeKiwi(Robot):
         # 在任何客户端发送机械臂动作之前，
         # 清除 left shoulder_lift 遗留的旧 Goal_Position。
         self._prime_left_shoulder_lift_goal()
+        self._prime_right_shoulder_lift_goal()
 
         logger.info(f"{self} connected.")
 
@@ -521,51 +522,28 @@ class LeKiwi(Robot):
 
 
 
-    def _prime_left_shoulder_lift_goal(self) -> None:
-        """
-        将左侧 shoulder_lift（ID2）的 Goal_Position
-        同步为当前 Present_Position。
+    def _prime_shoulder_lift_goal(self, bus, motor: str, label: str) -> None:
+        """将 shoulder_lift（ID2）的 Goal_Position 同步为当前 Present_Position。
 
-        不改变扭矩，不涉及故障 ID6。
+        避免上一次会话遗留的 Goal_Position 在启动使能扭矩时把肩关节驱动到
+        远端/机械止点，造成启动过流。
         """
-        motor = "arm_left_shoulder_lift"
-
-        if motor not in self.left_bus.motors:
+        if bus is None or motor not in bus.motors:
             return
 
-        present_raw = int(
-            self.left_bus.read(
-                "Present_Position",
-                motor,
-                normalize=False,
-            )
-        )
-
-        old_goal_raw = int(
-            self.left_bus.read(
-                "Goal_Position",
-                motor,
-                normalize=False,
-            )
-        )
-
-        torque = int(
-            self.left_bus.read(
-                "Torque_Enable",
-                motor,
-                normalize=False,
-            )
-        )
+        present_raw = int(bus.read("Present_Position", motor, normalize=False))
+        old_goal_raw = int(bus.read("Goal_Position", motor, normalize=False))
+        torque = int(bus.read("Torque_Enable", motor, normalize=False))
 
         print(
-            "[LEFT_LIFT_PRIME] "
+            f"[{label}_LIFT_PRIME] "
             f"torque={torque}, "
             f"present_raw={present_raw}, "
             f"old_goal_raw={old_goal_raw}"
         )
 
         # 使用原始值写回，避免任何二次换算。
-        self.left_bus.write(
+        bus.write(
             "Goal_Position",
             motor,
             present_raw,
@@ -573,24 +551,25 @@ class LeKiwi(Robot):
             num_retry=3,
         )
 
-        verified_goal = int(
-            self.left_bus.read(
-                "Goal_Position",
-                motor,
-                normalize=False,
-            )
-        )
+        verified_goal = int(bus.read("Goal_Position", motor, normalize=False))
 
         if abs(verified_goal - present_raw) > 2:
             raise RuntimeError(
-                "左侧 shoulder_lift 启动目标同步失败："
+                f"{label} 侧 shoulder_lift 启动目标同步失败："
                 f"present_raw={present_raw}, "
                 f"goal_raw={verified_goal}"
             )
 
-        print(
-            "[LEFT_LIFT_PRIME] "
-            f"已同步 Goal_Position={verified_goal}"
+        print(f"[{label}_LIFT_PRIME] 已同步 Goal_Position={verified_goal}")
+
+    def _prime_left_shoulder_lift_goal(self) -> None:
+        self._prime_shoulder_lift_goal(
+            self.left_bus, "arm_left_shoulder_lift", "LEFT"
+        )
+
+    def _prime_right_shoulder_lift_goal(self) -> None:
+        self._prime_shoulder_lift_goal(
+            self.right_bus, "arm_right_shoulder_lift", "RIGHT"
         )
 
 
