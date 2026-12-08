@@ -120,3 +120,15 @@ def test_other_joints_keep_absolute_limits():
 
     assert joint.min_value == pytest.approx(-100.0)
     assert joint.target == pytest.approx(45.0)
+
+
+def test_joint_debug_counts_clamped_deltas():
+    joint = _left_wrist_flex(70.0)
+    joint.reset_debug()
+    joint.apply_delta(10.0)  # max_step=1.5
+
+    summary = joint.debug_summary()
+    assert summary["calls"] == pytest.approx(1.0)
+    assert summary["clamp_pct"] == pytest.approx(100.0)
+    assert summary["requested"] == pytest.approx(10.0)
+    assert summary["applied"] == pytest.approx(1.5)

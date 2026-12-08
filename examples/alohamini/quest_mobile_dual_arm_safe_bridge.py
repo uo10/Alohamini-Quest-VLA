@@ -320,6 +320,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--startup-release-seconds", type=float, default=0.3)
     parser.add_argument("--status-log-interval", type=float, default=1.0)
     parser.add_argument("--limit-log-interval", type=float, default=1.0)
+    parser.add_argument(
+        "--diag",
+        action="store_true",
+        help="每 N 秒打印一次循环频率、UDP 包率、每关节 max_step 截断比例（只读，不改行为）",
+    )
+    parser.add_argument("--diag-interval", type=float, default=2.0)
     parser.add_argument("--change-epsilon", type=float, default=0.001)
 
     record_group = parser.add_mutually_exclusive_group()
@@ -647,7 +653,7 @@ def validate_config(c: SideConfig) -> None:
 def validate_args(args: argparse.Namespace, configs: Tuple[SideConfig, ...]) -> None:
     if not any(c.enabled for c in configs):
         raise ValueError("至少指定 --enable-left 或 --enable-right")
-    for name in ("fps", "udp_timeout", "reset_duration", "reset_fps"):
+    for name in ("fps", "udp_timeout", "reset_duration", "reset_fps", "diag_interval"):
         if float(getattr(args, name)) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} 必须大于 0")
     for name in ("startup_release_seconds", "status_log_interval", "limit_log_interval", "change_epsilon"):
@@ -1293,6 +1299,16 @@ def main() -> None:
         latest_addr: Optional[Tuple[str, int]] = None
         last_packet_time: Optional[float] = None
 
+        # 只读诊断计数：循环频率、UDP 包率、每关节 max_step 截断比例。
+        diag_last_t = time.monotonic()
+        udp_packets = 0
+        udp_seq = 0
+        last_cycle_udp_seq = -1
+        cycle_count = 0
+        fresh_cycles = 0
+        cycle_dt_sum = 0.0
+        cycle_dt_max = 0.0
+
         print(
             "[SAFETY][STARTUP_HOLD] 已捕获双臂位置和升降高度；"
             "左右 Grip 与两个摇杆按键均需先松开"
@@ -1306,6 +1322,8 @@ def main() -> None:
                     latest_payload = decoded
                     latest_addr = address
                     last_packet_time = time.monotonic()
+                    udp_packets += 1
+                    udp_seq += 1
                 else:
                     print("[UDP][WARN] payload 必须是 JSON object")
             except socket.timeout:
@@ -1321,6 +1339,40 @@ def main() -> None:
                 continue
             dt = period if state.last_cycle_time <= 0.0 else min(elapsed, 0.25)
             state.last_cycle_time = now
+
+            cycle_count += 1
+            cycle_dt_sum += elapsed
+            cycle_dt_max = max(cycle_dt_max, elapsed)
+            if udp_seq != last_cycle_udp_seq:
+                fresh_cycles += 1
+                last_cycle_udp_seq = udp_seq
+
+            if args.diag and now - diag_last_t >= args.diag_interval:
+                span = max(now - diag_last_t, 1e-6)
+                print(
+                    f"[DIAG] cyc={cycle_count / span:.1f}Hz "
+                    f"dt_avg={cycle_dt_sum / cycle_count * 1e3:.1f}ms "
+                    f"dt_max={cycle_dt_max * 1e3:.1f}ms "
+                    f"udp={udp_packets / span:.1f}pps "
+                    f"fresh={100.0 * fresh_cycles / cycle_count:.1f}% "
+                    f"timeout={state.timeout_latched} estop={state.estop_latched}"
+                )
+                for b in bundles:
+                    parts = []
+                    for name, stats in b.controller.debug_summary().items():
+                        parts.append(
+                            f"{name}[clamp={stats['clamp_pct']:.0f}%,"
+                            f"req={stats['requested'] / span:.1f}/s,"
+                            f"app={stats['applied'] / span:.1f}/s]"
+                        )
+                    print(f"[DIAG] {b.config.side}: " + " ".join(parts))
+                    b.controller.reset_debug()
+                diag_last_t = now
+                udp_packets = 0
+                cycle_count = 0
+                fresh_cycles = 0
+                cycle_dt_sum = 0.0
+                cycle_dt_max = 0.0
 
             # 一个双臂周期只读一次状态。
             if not args.dry_run:

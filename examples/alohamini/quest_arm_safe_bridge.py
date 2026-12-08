@@ -289,8 +289,16 @@ class JointTarget:
     max_step: float
     warning_margin: float = 0.0
 
+    # 只读诊断计数：统计每帧增量被 max_step 截断的比例，以及实际应用量。
+    debug_calls: int = field(default=0, init=False, repr=False)
+    debug_clamped: int = field(default=0, init=False, repr=False)
+    debug_requested: float = field(default=0.0, init=False, repr=False)
+    debug_applied: float = field(default=0.0, init=False, repr=False)
+
     def apply_delta(self, delta: float) -> None:
-        delta = clamp(float(delta), -self.max_step, self.max_step)
+        requested = float(delta)
+        before = self.target
+        delta = clamp(requested, -self.max_step, self.max_step)
 
         if delta > 0.0:
             distance = self.max_value - self.target
@@ -311,6 +319,27 @@ class JointTarget:
             self.min_value,
             self.max_value,
         )
+
+        self.debug_calls += 1
+        self.debug_requested += abs(requested)
+        self.debug_applied += abs(self.target - before)
+        if abs(requested) > self.max_step + 1e-9:
+            self.debug_clamped += 1
+
+    def reset_debug(self) -> None:
+        self.debug_calls = 0
+        self.debug_clamped = 0
+        self.debug_requested = 0.0
+        self.debug_applied = 0.0
+
+    def debug_summary(self) -> dict[str, float]:
+        calls = self.debug_calls
+        return {
+            "calls": float(calls),
+            "clamp_pct": (100.0 * self.debug_clamped / calls) if calls else 0.0,
+            "requested": self.debug_requested,
+            "applied": self.debug_applied,
+        }
 
     def capture(self, observation: Dict[str, Any]) -> None:
         if self.key not in observation:
@@ -467,6 +496,13 @@ class FullArmController:
 
     def targets(self) -> Dict[str, float]:
         return {joint.key: float(joint.target) for joint in self.joints}
+
+    def debug_summary(self) -> Dict[str, dict[str, float]]:
+        return {joint.name: joint.debug_summary() for joint in self.joints}
+
+    def reset_debug(self) -> None:
+        for joint in self.joints:
+            joint.reset_debug()
     
     def active_targets(self) -> Dict[str, float]:
         """
