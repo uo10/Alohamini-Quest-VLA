@@ -223,6 +223,8 @@ class LeKiwi(Robot):
         # 超过这个时间仍无画面则停机并抛出 CameraUnavailableError。
         self._camera_max_stale_s = 3.0
         self._camera_reconnect_interval_s = 0.5
+        # read_latest 模式下允许的最新帧年龄；超过则按超时处理。
+        self._camera_latest_max_age_ms = 500
         self._camera_last_frame: dict[str, Any] = {}
         self._camera_outage_since: dict[str, float] = {}
         self._camera_last_reconnect_t: dict[str, float] = {}
@@ -921,7 +923,10 @@ class LeKiwi(Robot):
         """
         now = time.monotonic()
         try:
-            frame = cam.async_read()
+            if getattr(self.config, "camera_read_mode", "async") == "latest":
+                frame = cam.read_latest(max_age_ms=self._camera_latest_max_age_ms)
+            else:
+                frame = cam.async_read()
         except Exception as exc:
             last_frame = self._camera_last_frame.get(cam_key)
             if last_frame is None:

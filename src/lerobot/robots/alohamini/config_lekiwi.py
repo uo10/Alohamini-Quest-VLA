@@ -87,6 +87,10 @@ class LeKiwiConfig(RobotConfig):
     # 默认关闭；只读记录，不改变任何保护判定或动作。
     current_diagnostics_path: str | None = None
 
+    # "async": 逐帧等待（训练/回放保持原语义）
+    # "latest": 直接取后台线程最新帧，避免相机帧率拖慢控制循环（遥操作 Host 使用）
+    camera_read_mode: str = "async"
+
     cameras: dict[str, CameraConfig] = field(default_factory=lekiwi_cameras_config)
 
     # Set to `True` for backward compatibility with previous policies/dataset

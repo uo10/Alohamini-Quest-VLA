@@ -359,6 +359,9 @@ python -u -m lerobot.robots.alohamini.lekiwi_host \
   --robot_model alohamini2 \
   --left-port  /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B14113967-if00 \
   --right-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B14033178-if00 \
+  --camera-read-mode latest \
+  --max-loop-freq 30 \
+  --obs-publish-hz 20 \
   --current-diag-path /nvme/alohamini_data/diag/$(date +%F)_field1.jsonl \
   2>&1 | tee /tmp/host_$(date +%F)_field1.log
 
@@ -386,7 +389,7 @@ sudo fuser -k 5005/udp 2>/dev/null || true
 rm -f /tmp/alohamini_estop
 sleep 2
 
-python -u examples/alohamini/quest_mobile_dual_arm_safe_bridge.py
+python -u examples/alohamini/quest_mobile_dual_arm_safe_bridge.py --fps 30
 
 调试阶段先加 --no-record，确认五路相机稳定后再录正式数据。
 
@@ -703,6 +706,9 @@ python -u -m lerobot.robots.alohamini.lekiwi_host \
   --robot_model alohamini2 \
   --left-port  /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B14113967-if00 \
   --right-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B14033178-if00 \
+  --camera-read-mode latest \
+  --max-loop-freq 30 \
+  --obs-publish-hz 20 \
   --current-diag-path /nvme/alohamini_data/diag/$(date +%F)_field1.jsonl \
   2>&1 | tee /tmp/host_$(date +%F)_field1.log
 
@@ -717,7 +723,7 @@ sudo fuser -k 5005/udp 2>/dev/null || true
 rm -f /tmp/alohamini_estop
 sleep 2
 
-python -u examples/alohamini/quest_mobile_dual_arm_safe_bridge.py
+python -u examples/alohamini/quest_mobile_dual_arm_safe_bridge.py --fps 30
 
 急停：
 

@@ -103,6 +103,27 @@ def main():
             "用于升降保持策略尚未验证时测试双臂/底盘。"
         ),
     )
+    parser.add_argument(
+        "--camera-read-mode",
+        choices=("async", "latest"),
+        default="latest",
+        help=(
+            "相机读取方式。latest 直接取后台线程的最新帧，不等待下一帧，"
+            "避免视频帧率拖慢动作控制；async 保持原有逐帧等待行为。"
+        ),
+    )
+    parser.add_argument(
+        "--max-loop-freq",
+        type=int,
+        default=30,
+        help="命令循环频率上限（Hz）。动作流畅度主要受此值和 Bridge --fps 影响。",
+    )
+    parser.add_argument(
+        "--obs-publish-hz",
+        type=float,
+        default=20.0,
+        help="相机/观测的编码与发布频率（Hz），与命令循环解耦。",
+    )
     args = parser.parse_args()
 
     logging.info("Configuring LeKiwi")
@@ -116,6 +137,7 @@ def main():
         robot_config.right_port = args.right_port
     robot_config.current_diagnostics_path = args.current_diag_path
     robot_config.lift_enabled = not args.no_lift
+    robot_config.camera_read_mode = args.camera_read_mode
     if args.no_follower:
         logging.info("no_follower mode: follower arms will not connect, only base and lift operate.")
     if args.no_lift:
@@ -135,10 +157,13 @@ def main():
 
     logging.info("Starting HostAgent")
     host_config = LeKiwiHostConfig()
+    host_config.max_loop_freq_hz = args.max_loop_freq
     host = LeKiwiHost(host_config)
 
     last_cmd_time = time.time()
     watchdog_active = False
+    publish_interval_s = 1.0 / max(args.obs_publish_hz, 0.1)
+    last_publish_mono = 0.0
     logging.info("Waiting for commands...")
 
     try:
@@ -174,32 +199,41 @@ def main():
                 robot.stop_motion()
 
 
-            try:
-                last_observation = robot.get_observation()
-            except CameraUnavailableError as exc:
-                # 相机持续无画面：lekiwi 已尝试停底盘/升降，这里干净退出，
-                # 不再以 traceback 方式终止，避免掩盖原始故障。
-                logging.error("Camera unavailable; stopping host: %s", exc)
-                break
-            t_after_obs = time.perf_counter()
+            # 相机/观测编码与发布按 obs_publish_hz 限频，和命令循环解耦：
+            # 相机帧率不再决定动作更新频率。
+            t_after_obs = t_after_cmd
+            t_after_encode = t_after_cmd
+            t_after_publish = t_after_cmd
 
-            # Encode ndarrays to base64 strings
-            for cam_key, _ in robot.cameras.items():
-                ret, buffer = cv2.imencode(
-                    ".jpg", last_observation[cam_key], [int(cv2.IMWRITE_JPEG_QUALITY), 90]
-                )
-                if ret:
-                    last_observation[cam_key] = base64.b64encode(buffer).decode("utf-8")
-                else:
-                    last_observation[cam_key] = ""
-            t_after_encode = time.perf_counter()
+            now_mono = time.monotonic()
+            if now_mono - last_publish_mono >= publish_interval_s:
+                try:
+                    last_observation = robot.get_observation()
+                except CameraUnavailableError as exc:
+                    # 相机持续无画面：lekiwi 已尝试停底盘/升降，这里干净退出，
+                    # 不再以 traceback 方式终止，避免掩盖原始故障。
+                    logging.error("Camera unavailable; stopping host: %s", exc)
+                    break
+                last_publish_mono = now_mono
+                t_after_obs = time.perf_counter()
 
-            # Send the observation to the remote agent
-            try:
-                host.zmq_observation_socket.send_string(json.dumps(last_observation), flags=zmq.NOBLOCK)
-            except zmq.Again:
-                logging.info("Dropping observation, no client connected")
-            t_after_publish = time.perf_counter()
+                # Encode ndarrays to base64 strings
+                for cam_key, _ in robot.cameras.items():
+                    ret, buffer = cv2.imencode(
+                        ".jpg", last_observation[cam_key], [int(cv2.IMWRITE_JPEG_QUALITY), 90]
+                    )
+                    if ret:
+                        last_observation[cam_key] = base64.b64encode(buffer).decode("utf-8")
+                    else:
+                        last_observation[cam_key] = ""
+                t_after_encode = time.perf_counter()
+
+                # Send the observation to the remote agent
+                try:
+                    host.zmq_observation_socket.send_string(json.dumps(last_observation), flags=zmq.NOBLOCK)
+                except zmq.Again:
+                    logging.info("Dropping observation, no client connected")
+                t_after_publish = time.perf_counter()
 
             # Ensure a short sleep to avoid overloading the CPU.
             elapsed = time.time() - loop_start_time

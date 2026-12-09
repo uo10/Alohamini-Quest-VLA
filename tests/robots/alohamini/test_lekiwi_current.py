@@ -465,8 +465,18 @@ class FakeCamera:
         self.is_connected = True
         self.connect_calls = 0
         self.disconnect_calls = 0
+        self.async_read_calls = 0
+        self.read_latest_calls = 0
 
     def async_read(self, timeout_ms=200):
+        self.async_read_calls += 1
+        if self.fail_reads > 0:
+            self.fail_reads -= 1
+            raise TimeoutError("fake camera timeout")
+        return self.frame
+
+    def read_latest(self, max_age_ms=500):
+        self.read_latest_calls += 1
         if self.fail_reads > 0:
             self.fail_reads -= 1
             raise TimeoutError("fake camera timeout")
@@ -538,3 +548,16 @@ def test_disconnect_continues_after_one_bus_fails(robot, monkeypatch):
 
     assert robot.right_bus.disconnect_count == 1
     assert cam.disconnect_calls == 1
+
+
+def test_camera_latest_mode_avoids_waiting_for_next_frame(robot):
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    cam = FakeCamera(frame)
+    robot.cameras = {"wrist_right": cam}
+    robot.config.camera_read_mode = "latest"
+
+    observation = robot.get_observation()
+
+    assert observation["wrist_right"] is frame
+    assert cam.read_latest_calls == 1
+    assert cam.async_read_calls == 0
